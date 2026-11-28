@@ -10,7 +10,7 @@ channels-redis==4.2.0
 daphne==4.0.0  # ASGI-сервер для Channels
 
 # База данных
-psycopg2-binary==2.9.9  # Адаптер для PostgreSQL
+psycopg2-binary  # Адаптер для PostgreSQL
 
 # Кэш и брокер задач
 redis==5.0.1
@@ -20,7 +20,7 @@ celery==5.3.6
 django-cors-headers==4.3.1
 
 # Работа с изображениями (аватарки)
-Pillow==10.2.0
+Pillow
 
 # Переменные окружения
 python-dotenv==1.0.1

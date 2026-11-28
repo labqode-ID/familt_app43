@@ -1,3 +1,223 @@
-from django.shortcuts import render
+# families/views.py
 
-# Create your views here.
+from rest_framework import generics, status, permissions, serializers
+from rest_framework.response import Response
+from .models import Family, Membership, FamilyInvite, Task, Event
+from .serializers import (
+    FamilySerializer, FamilyInviteSerializer, MembershipSerializer,
+    TaskSerializer, EventSerializer
+)
+from django.shortcuts import get_object_or_404
+
+
+class IsFamilyOwner(permissions.BasePermission):
+    """Шпаргалка: Разрешение, только владелец семьи может выполнять действие"""
+    def has_object_permission(self, request, view, obj):
+        # obj здесь - это экземпляр Membership, поэтому берем obj.family
+        membership = Membership.objects.filter(
+            user=request.user, 
+            family=obj.family,
+            role='owner', 
+            is_active=True
+        ).first()
+        return bool(membership)
+
+
+class FamilyListCreateView(generics.ListCreateAPIView):
+    """Шпаргалка: GET - список семей, POST - создание новой семьи"""
+    serializer_class = FamilySerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        return Family.objects.filter(memberships__user=self.request.user, memberships__is_active=True).distinct()
+
+    def perform_create(self, serializer):
+        family = serializer.save()
+        nickname = getattr(self.request.user, 'first_name', '') or getattr(self.request.user, 'email', 'Владелец').split('@')[0]
+        Membership.objects.create(
+            user=self.request.user,
+            family=family,
+            role='owner',
+            nickname=nickname
+        )
+
+
+class FamilyInviteCreateView(generics.CreateAPIView):
+    """Шпаргалка: Создание приглашения в семью (только для owner)"""
+    serializer_class = FamilyInviteSerializer
+    permission_classes = [permissions.IsAuthenticated, IsFamilyOwner]
+
+    def perform_create(self, serializer):
+        membership = Membership.objects.filter(user=self.request.user, role='owner', is_active=True).first()
+        if not membership:
+            raise serializers.ValidationError({"detail": "Вы не являетесь владельцем семьи"})
+        serializer.save(family=membership.family, created_by=self.request.user)
+
+
+class FamilyJoinView(generics.GenericAPIView):
+    """Шпаргалка: Вход в семью по инвайт-коду"""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, code):
+        invite = get_object_or_404(FamilyInvite, code=code)
+        
+        if not invite.is_valid():
+            return Response({"error": "Приглашение недействительно"}, status=status.HTTP_400_BAD_REQUEST)
+        
+        if Membership.objects.filter(user=request.user, family=invite.family, is_active=True).exists():
+            return Response({"error": "Вы уже состоите в этой семье"}, status=status.HTTP_400_BAD_REQUEST)
+
+        if Membership.objects.filter(user=request.user, is_active=True).exists():
+            return Response({"error": "Вы уже состоите в другой семье"}, status=status.HTTP_400_BAD_REQUEST)
+
+        nickname = getattr(request.user, 'first_name', '') or 'Участник'
+        Membership.objects.create(
+            user=request.user,
+            family=invite.family,
+            role='child',
+            nickname=nickname
+        )
+        
+        invite.used_count += 1
+        invite.save()
+
+        return Response({
+            "message": f"Вы успешно присоединились к семье '{invite.family.name}'",
+            "family_id": str(invite.family.id)
+        }, status=status.HTTP_200_OK)
+
+
+class FamilyMemberListView(generics.ListAPIView):
+    """Шпаргалка: Просмотр списка всех активных участников текущей семьи"""
+    serializer_class = MembershipSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        user_membership = Membership.objects.filter(user=self.request.user, is_active=True).first()
+        if not user_membership:
+            return Membership.objects.none()
+        return Membership.objects.filter(family=user_membership.family, is_active=True)
+
+
+class FamilyMemberUpdateView(generics.UpdateAPIView):
+    """Шпаргалка: Изменение роли участника (доступно ТОЛЬКО владельцу)"""
+    serializer_class = MembershipSerializer
+    permission_classes = [permissions.IsAuthenticated, IsFamilyOwner]
+    
+    def get_queryset(self):
+        user_membership = Membership.objects.filter(user=self.request.user, is_active=True).first()
+        if not user_membership:
+            return Membership.objects.none()
+        return Membership.objects.filter(family=user_membership.family, is_active=True)
+
+    def perform_update(self, serializer):
+        target_membership = self.get_object()
+        new_role = serializer.validated_data.get('role')
+        
+        if target_membership.role == 'owner' and new_role != 'owner':
+            owners_count = Membership.objects.filter(
+                family=target_membership.family, role='owner', is_active=True
+            ).count()
+            if owners_count <= 1:
+                raise serializers.ValidationError("Нельзя понизить роль последнего владельца семьи")
+        
+        serializer.save()
+
+
+class FamilyMemberDestroyView(generics.DestroyAPIView):
+    """Шпаргалка: Исключение участника из семьи или самостоятельный выход"""
+    permission_classes = [permissions.IsAuthenticated]
+    
+    def get_queryset(self):
+        user_membership = Membership.objects.filter(user=self.request.user, is_active=True).first()
+        if not user_membership:
+            return Membership.objects.none()
+        return Membership.objects.filter(family=user_membership.family, is_active=True)
+
+    def perform_destroy(self, instance):
+        if instance.user != self.request.user:
+            is_owner = Membership.objects.filter(
+                user=self.request.user, family=instance.family, role='owner', is_active=True
+            ).exists()
+            
+            if not is_owner:
+                raise permissions.PermissionDenied("Только владелец может исключать других участников")
+            
+            if instance.role == 'owner':
+                owners_count = Membership.objects.filter(
+                    family=instance.family, role='owner', is_active=True
+                ).count()
+                if owners_count <= 1:
+                    raise serializers.ValidationError("Нельзя исключить последнего владельца")
+        
+        instance.is_active = False
+        instance.save()
+
+
+# ==========================================
+# НОВЫЕ VIEW ДЛЯ ЗАДАЧ (TASKS)
+# ==========================================
+
+class TaskListCreateView(generics.ListCreateAPIView):
+    """Шпаргалка: GET - список задач семьи, POST - создание новой задачи"""
+    serializer_class = TaskSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        user_membership = Membership.objects.filter(user=self.request.user, is_active=True).first()
+        if not user_membership:
+            return Task.objects.none()
+        return Task.objects.filter(family=user_membership.family)
+
+    def perform_create(self, serializer):
+        user_membership = Membership.objects.filter(user=self.request.user, is_active=True).first()
+        if not user_membership:
+            raise serializers.ValidationError("Вы не состоите ни в одной активной семье")
+        # Автоматически привязываем задачу к семье и создателю
+        serializer.save(family=user_membership.family, created_by=self.request.user)
+
+
+class TaskDetailView(generics.RetrieveUpdateDestroyAPIView):
+    """Шпаргалка: GET, PATCH (смена статуса), DELETE конкретной задачи"""
+    serializer_class = TaskSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        user_membership = Membership.objects.filter(user=self.request.user, is_active=True).first()
+        if not user_membership:
+            return Task.objects.none()
+        return Task.objects.filter(family=user_membership.family)
+
+
+# ==========================================
+# НОВЫЕ VIEW ДЛЯ СОБЫТИЙ (EVENTS)
+# ==========================================
+
+class EventListCreateView(generics.ListCreateAPIView):
+    """Шпаргалка: GET - список событий семьи, POST - создание нового события"""
+    serializer_class = EventSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        user_membership = Membership.objects.filter(user=self.request.user, is_active=True).first()
+        if not user_membership:
+            return Event.objects.none()
+        return Event.objects.filter(family=user_membership.family)
+
+    def perform_create(self, serializer):
+        user_membership = Membership.objects.filter(user=self.request.user, is_active=True).first()
+        if not user_membership:
+            raise serializers.ValidationError("Вы не состоите ни в одной активной семье")
+        serializer.save(family=user_membership.family, created_by=self.request.user)
+
+
+class EventDetailView(generics.RetrieveUpdateDestroyAPIView):
+    """Шпаргалка: GET, PATCH, DELETE конкретного события"""
+    serializer_class = EventSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        user_membership = Membership.objects.filter(user=self.request.user, is_active=True).first()
+        if not user_membership:
+            return Event.objects.none()
+        return Event.objects.filter(family=user_membership.family)

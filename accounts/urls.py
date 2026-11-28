@@ -1,20 +1,15 @@
 # accounts/urls.py
-# Маршруты для аутентификации
-
 from django.urls import path
-from rest_framework_simplejwt.views import (
-    TokenObtainPairView,
-    TokenRefreshView,
-)
+from rest_framework_simplejwt.views import TokenRefreshView
+from .views import UserRegistrationView, CustomTokenObtainPairView
 
 urlpatterns = [
-    # Получение JWT-токена (логин)
-    # POST /api/auth/token/
-    # Body: {"email": "user@example.com", "password": "password123"}
-    path('token/', TokenObtainPairView.as_view(), name='token_obtain_pair'),
+    # Регистрация нового пользователя
+    path('register/', UserRegistrationView.as_view(), name='auth_register'),
     
-    # Обновление JWT-токена
-    # POST /api/auth/refresh/
-    # Body: {"refresh": "<refresh_token>"}
+    # Получение JWT токенов (логин)
+    path('token/', CustomTokenObtainPairView.as_view(), name='token_obtain_pair'),
+    
+    # Обновление JWT токена (refresh)
     path('token/refresh/', TokenRefreshView.as_view(), name='token_refresh'),
 ]

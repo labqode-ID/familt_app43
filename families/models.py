@@ -1,5 +1,5 @@
 # families/models.py
-# Модели для семей, участников, инвайтов и событий
+# Модели для семей, участников, инвайтов, событий и задач
 
 from django.db import models
 from django.conf import settings
@@ -35,6 +35,7 @@ class Membership(BaseModel):
     
     # Роли в семье
     ROLE_CHOICES = (
+        ('admin', 'Администратор'),
         ('owner', 'Владелец'),      # Создатель семьи, полные права
         ('parent', 'Родитель'),     # Родительские права
         ('child', 'Ребёнок'),       # Ограниченные права
@@ -260,3 +261,78 @@ class Event(BaseModel):
     
     def __str__(self):
         return f'{self.title} ({self.event_date.strftime("%d.%m.%Y")})'
+
+
+class Task(BaseModel):
+    """
+    Шпаргалка: Модель семейной задачи.
+    Задача, которую можно назначить конкретному члену семьи.
+    """
+    
+    # Статусы задачи
+    STATUS_CHOICES = (
+        ('pending', 'В ожидании'),
+        ('in_progress', 'В процессе'),
+        ('done', 'Выполнено'),
+    )
+    
+    # Семья, к которой привязана задача
+    family = models.ForeignKey(
+        'Family',
+        on_delete=models.CASCADE,
+        related_name='tasks',
+        verbose_name='Семья'
+    )
+    
+    # Название задачи
+    title = models.CharField(
+        max_length=255,
+        verbose_name='Название задачи'
+    )
+    
+    # Описание задачи (опционально)
+    description = models.TextField(
+        blank=True,
+        verbose_name='Описание'
+    )
+    
+    # Кто должен выполнить задачу (может быть пустым, если задача общая)
+    assignee = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='assigned_tasks',
+        verbose_name='Исполнитель'
+    )
+    
+    # Кто создал задачу
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='created_tasks',
+        verbose_name='Создатель'
+    )
+    
+    # Статус задачи
+    status = models.CharField(
+        max_length=20,
+        choices=STATUS_CHOICES,
+        default='pending',
+        verbose_name='Статус'
+    )
+    
+    # Срок выполнения (опционально)
+    due_date = models.DateTimeField(
+        null=True,
+        blank=True,
+        verbose_name='Срок выполнения'
+    )
+    
+    class Meta:
+        verbose_name = 'Задача'
+        verbose_name_plural = 'Задачи'
+        ordering = ['-created_at']
+    
+    def __str__(self):
+        return f'{self.title} ({self.get_status_display()})'

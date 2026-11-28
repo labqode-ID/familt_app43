@@ -82,7 +82,7 @@ DATABASES = {
         'NAME': os.getenv('POSTGRES_DB', 'family_app_db'),
         'USER': os.getenv('POSTGRES_USER', 'family_user'),
         'PASSWORD': os.getenv('POSTGRES_PASSWORD', 'family_password_123'),
-        'HOST': os.getenv('POSTGRES_HOST', 'localhost'),
+        'HOST': os.getenv('POSTGRES_HOST', 'db'),
         'PORT': os.getenv('POSTGRES_PORT', '5432'),
     }
 }
@@ -163,11 +163,13 @@ CHANNEL_LAYERS = {
     },
 }
 
-# CORS (Cross-Origin Resource Sharing)
-# Разрешённые домены для мобильных клиентов
+# Разрешаем все origins, если DEBUG=True (для разработки)
+CORS_ALLOW_ALL_ORIGINS = os.getenv('DEBUG', 'False') == 'True'
+
+# Конкретные разрешенные домены (резервный вариант)
 CORS_ALLOWED_ORIGINS = os.getenv(
     'CORS_ALLOWED_ORIGINS',
-    'http://localhost:3000,http://localhost:8081'
+    'http://localhost:3000,http://localhost:8081,http://127.0.0.1:8000'
 ).split(',')
 
 # Разрешить все origins в режиме разработки
