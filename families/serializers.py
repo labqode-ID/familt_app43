@@ -1,7 +1,7 @@
 # families/serializers.py
 
 from rest_framework import serializers
-from .models import Family, Membership, FamilyInvite, Event, Task
+from .models import Family, Membership, FamilyInvite, Event, Task, ChatMessage
 import uuid
 
 
@@ -83,3 +83,19 @@ class TaskSerializer(serializers.ModelSerializer):
 
     def get_created_by_name(self, obj):
         return getattr(obj.created_by, 'first_name', '') or obj.created_by.email.split('@')[0]
+
+
+class ChatMessageSerializer(serializers.ModelSerializer):
+    """Шпаргалка: Сериализатор сообщения чата. Добавляем имя отправителя."""
+    sender_name = serializers.SerializerMethodField(read_only=True)
+
+    class Meta:
+        model = ChatMessage
+        fields = (
+            'id', 'family', 'sender', 'sender_name', 'content', 
+            'message_type', 'created_at'
+        )
+        read_only_fields = ('id', 'family', 'sender', 'created_at')
+
+    def get_sender_name(self, obj):
+        return getattr(obj.sender, 'first_name', '') or obj.sender.email.split('@')[0]

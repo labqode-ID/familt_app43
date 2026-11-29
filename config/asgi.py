@@ -4,18 +4,21 @@
 import os
 from django.core.asgi import get_asgi_application
 
-# Устанавливаем настройки Django
+# 1. Устанавливаем переменную окружения
 os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'config.settings')
 
-# Инициализируем Django ASGI-приложение
+# 2. Инициализируем Django
 django_asgi_app = get_asgi_application()
 
-# Импортируем Channels и маршрутизацию
-from channels.routing import ProtocolTypeRouter
+# 3. Импортируем Channels и наши маршруты
+from channels.routing import ProtocolTypeRouter, URLRouter
+from config import routing
 
-# Маршрутизация протоколов
-# HTTP — стандартные запросы, WebSocket — для real-time (добавим позже)
+# 4. Собираем приложение БЕЗ AuthMiddlewareStack
+# Шпаргалка: Мы сами аутентифицируем пользователя в consumers.py через JWT-токен из URL
 application = ProtocolTypeRouter({
-    'http': django_asgi_app,
-    # 'websocket': ... # Добавим на Этапе 3
+    "http": django_asgi_app,
+    "websocket": URLRouter(
+        routing.websocket_urlpatterns
+    ),
 })

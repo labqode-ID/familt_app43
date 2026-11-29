@@ -1,7 +1,6 @@
 # docker-compose.yml
 # Конфигурация всех сервисов для локальной разработки
 
-
 services:
   # PostgreSQL + PostGIS
   db:
@@ -31,12 +30,12 @@ services:
       timeout: 5s
       retries: 5
 
-  # Django-приложение (ASGI)
+  # Django-приложение (ASGI через Daphne для поддержки WebSocket)
   web:
     build: .
     command: >
       sh -c "python manage.py migrate &&
-             python manage.py runserver 0.0.0.0:8000"
+             daphne -b 0.0.0.0 -p 8000 config.asgi:application"
     volumes:
       - .:/app
     ports:
