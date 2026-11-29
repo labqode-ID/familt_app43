@@ -18,7 +18,12 @@ SECRET_KEY = os.getenv('SECRET_KEY', 'django-insecure-change-me-in-production')
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = os.getenv('DEBUG', 'False') == 'True'
 
-ALLOWED_HOSTS = os.getenv('ALLOWED_HOSTS', 'localhost,127.0.0.1').split(',')
+# Шпаргалка: В dev-режиме разрешаем ВСЕ хосты, чтобы Codespaces-домены (.app.github.dev)
+# не вызывали 400 Bad Request. В production это нужно заменить на конкретный список.
+if DEBUG:
+    ALLOWED_HOSTS = ['*']
+else:
+    ALLOWED_HOSTS = os.getenv('ALLOWED_HOSTS', 'localhost,127.0.0.1').split(',')
 
 # Application definition
 INSTALLED_APPS = [
@@ -163,17 +168,56 @@ CHANNEL_LAYERS = {
     },
 }
 
-# Разрешаем все origins, если DEBUG=True (для разработки)
-CORS_ALLOW_ALL_ORIGINS = os.getenv('DEBUG', 'False') == 'True'
+# ============================================
+# CORS настройки для работы с Flutter/вебом
+# ============================================
 
-# Конкретные разрешенные домены (резервный вариант)
-CORS_ALLOWED_ORIGINS = os.getenv(
-    'CORS_ALLOWED_ORIGINS',
-    'http://localhost:3000,http://localhost:8081,http://127.0.0.1:8000'
-).split(',')
+# Шпаргалка: ЖЁСТКО включаем CORS для всех origins в разработке.
+# Это решает проблему между поддоменами 3000 и 8000 в Codespaces.
+CORS_ALLOW_ALL_ORIGINS = True
 
-# Разрешить все origins в режиме разработки
-CORS_ALLOW_ALL_ORIGINS = DEBUG
+# Шпаргалка: Разрешаем все методы (GET, POST, PUT, PATCH, DELETE, OPTIONS)
+CORS_ALLOW_METHODS = [
+    'DELETE',
+    'GET',
+    'OPTIONS',
+    'PATCH',
+    'POST',
+    'PUT',
+]
+
+# Шпаргалка: Разрешаем все заголовки (Authorization, Content-Type и т.д.)
+CORS_ALLOW_HEADERS = [
+    'accept',
+    'accept-encoding',
+    'authorization',
+    'content-type',
+    'dnt',
+    'origin',
+    'user-agent',
+    'x-csrftoken',
+    'x-requested-with',
+]
+
+# Шпаргалка: Разрешаем передавать credentials (cookies, auth headers)
+CORS_ALLOW_CREDENTIALS = True
+
+# ============================================
+# Настройки для работы за HTTPS-прокси Codespaces
+# ============================================
+
+# Шпаргалка: Codespaces проксирует HTTPS-запросы как HTTP внутри контейнера.
+# Этот заголовок сообщает Django, что оригинальный запрос был HTTPS.
+SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+
+# Шпаргалка: Разрешаем CSRF-токены для доменов Codespaces.
+# Без этого Django будет отклонять POST-запросы с 403.
+CSRF_TRUSTED_ORIGINS = [
+    'https://*.app.github.dev',
+    'http://localhost:3000',
+    'http://localhost:8000',
+    'http://127.0.0.1:8000',
+]
 
 # Celery (фоновые задачи)
 CELERY_BROKER_URL = os.getenv('REDIS_URL', 'redis://localhost:6379/0')
