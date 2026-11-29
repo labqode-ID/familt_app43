@@ -1,6 +1,7 @@
 // lib/providers/auth_provider.dart
 // Шпаргалка: Provider для управления состоянием аутентификации
 
+import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../services/api_service.dart';
@@ -11,6 +12,7 @@ class AuthProvider with ChangeNotifier {
   
   String? _accessToken;
   String? _refreshToken;
+  String? _userId;
   bool _isLoading = false;
   String? _errorMessage;
   bool _isLoggedIn = false;
@@ -18,9 +20,29 @@ class AuthProvider with ChangeNotifier {
   // Геттеры
   String? get accessToken => _accessToken;
   String? get refreshToken => _refreshToken;
+  String? get userId => _userId;
   bool get isLoading => _isLoading;
   String? get errorMessage => _errorMessage;
   bool get isLoggedIn => _isLoggedIn;
+
+  // Шпаргалка: Извлечение user_id из JWT-токена.
+  // JWT = header.payload.signature (разделены точками).
+  // Payload — это base64-encoded JSON с полем "user_id".
+  String? _extractUserId(String token) {
+    try {
+      final parts = token.split('.');
+      if (parts.length != 3) return null;
+      
+      // Декодируем payload (вторая часть)
+      final payload = utf8.decode(base64Url.decode(base64Url.normalize(parts[1])));
+      final Map<String, dynamic> payloadJson = jsonDecode(payload);
+      
+      // Django SimpleJWT хранит ID в поле "user_id"
+      return payloadJson['user_id']?.toString();
+    } catch (e) {
+      return null;
+    }
+  }
 
   // Проверка, есть ли сохранённый токен
   Future<void> checkAuthStatus() async {
@@ -30,6 +52,7 @@ class AuthProvider with ChangeNotifier {
     
     if (_accessToken != null) {
       _isLoggedIn = true;
+      _userId = _extractUserId(_accessToken!);
     }
     notifyListeners();
   }
@@ -50,6 +73,7 @@ class AuthProvider with ChangeNotifier {
       
       _accessToken = tokenResponse.access;
       _refreshToken = tokenResponse.refresh;
+      _userId = _extractUserId(tokenResponse.access);
       _isLoggedIn = true;
       _isLoading = false;
       notifyListeners();
@@ -71,6 +95,7 @@ class AuthProvider with ChangeNotifier {
     
     _accessToken = null;
     _refreshToken = null;
+    _userId = null;
     _isLoggedIn = false;
     notifyListeners();
   }

@@ -8,6 +8,7 @@ import 'login_screen.dart';
 import 'members_screen.dart';
 import 'tasks_screen.dart';
 import 'events_screen.dart';
+import 'chat_screen.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -23,9 +24,10 @@ class _HomeScreenState extends State<HomeScreen> {
   // Шпаргалка: Заголовки вкладок для AppBar
   final List<String> _titles = ['Чат', 'Задачи', 'События', 'Участники'];
 
-  // Шпаргалка: Список экранов. const убран для экранов с состоянием.
+  // Шпаргалка: Список экранов.
+  // ChatScreen использует Key для пересоздания при переключении (чтобы переподключался WebSocket).
   final List<Widget> _screens = [
-    const _PlaceholderScreen(title: 'Чат'),
+    const ChatScreen(),
     TasksScreen(),
     EventsScreen(),
     MembersScreen(),
@@ -81,35 +83,6 @@ class _HomeScreenState extends State<HomeScreen> {
             selectedIcon: Icon(Icons.people),
             label: 'Участники',
           ),
-        ],
-      ),
-    );
-  }
-}
-
-// Шпаргалка: Виджет-заглушка для ещё не реализованных вкладок
-class _PlaceholderScreen extends StatelessWidget {
-  final String title;
-  const _PlaceholderScreen({required this.title});
-
-  @override
-  Widget build(BuildContext context) {
-    return Center(
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Icon(
-            Icons.construction,
-            size: 64,
-            color: Theme.of(context).colorScheme.primary,
-          ),
-          const SizedBox(height: 16),
-          Text(
-            'Вкладка: $title',
-            style: Theme.of(context).textTheme.headlineSmall,
-          ),
-          const SizedBox(height: 8),
-          const Text('Скоро здесь появится контент 👷'),
         ],
       ),
     );

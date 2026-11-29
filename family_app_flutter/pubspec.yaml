@@ -20,6 +20,9 @@ dependencies:
   
   # Шпаргалка: Хранение токена локально
   shared_preferences: ^2.2.2
+  
+  # Шпаргалка: WebSocket для чата в реальном времени
+  web_socket_channel: ^2.4.0
 
 dev_dependencies:
   flutter_test:

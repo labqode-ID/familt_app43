@@ -69,6 +69,15 @@ class ApiService {
     }
   }
 
+  // Шпаргалка: Получение ID первой семьи пользователя (для чата)
+  Future<String?> getFamilyId(String token) async {
+    final families = await getFamilies(token);
+    if (families.isNotEmpty) {
+      return families[0]['id'];
+    }
+    return null;
+  }
+
   // Шпаргалка: Список участников семьи
   Future<List<Membership>> getMembers(String token) async {
     final response = await http.get(
