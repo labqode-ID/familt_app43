@@ -1,12 +1,13 @@
 // lib/screens/home_screen.dart
 // Шпаргалка: Главный экран с нижней навигацией по 4 вкладкам.
-// Пока вкладки - заглушки, наполним их по очереди.
 
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../providers/auth_provider.dart';
 import 'login_screen.dart';
 import 'members_screen.dart';
+import 'tasks_screen.dart';
+import 'events_screen.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -22,12 +23,11 @@ class _HomeScreenState extends State<HomeScreen> {
   // Шпаргалка: Заголовки вкладок для AppBar
   final List<String> _titles = ['Чат', 'Задачи', 'События', 'Участники'];
 
-  // Шпаргалка: Список экранов. Вкладка "Участники" уже подключена к API.
-  // const убран, т.к. MembersScreen загружает данные и не может быть const.
+  // Шпаргалка: Список экранов. const убран для экранов с состоянием.
   final List<Widget> _screens = [
     const _PlaceholderScreen(title: 'Чат'),
-    const _PlaceholderScreen(title: 'Задачи'),
-    const _PlaceholderScreen(title: 'События'),
+    TasksScreen(),
+    EventsScreen(),
     MembersScreen(),
   ];
 
@@ -53,7 +53,6 @@ class _HomeScreenState extends State<HomeScreen> {
         ],
       ),
       body: _screens[_currentIndex],
-      // Шпаргалка: Нижняя навигация с 4 вкладками
       bottomNavigationBar: NavigationBar(
         selectedIndex: _currentIndex,
         onDestinationSelected: (index) {
