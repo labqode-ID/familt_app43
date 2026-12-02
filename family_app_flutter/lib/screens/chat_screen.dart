@@ -1,9 +1,9 @@
 // lib/screens/chat_screen.dart
-// Шпаргалка: Двухколоночный экран чата с историей сообщений.
-// Слева: список участников со статусами (online/offline/dnd).
+// Шпаргалка: Двухколоночный экран чата с историей и поиском.
+// Слева: список участников со статусами. Кнопка смены статуса — рядом с "вы".
 // Справа: переписка в реальном времени + загрузка истории.
-// ВАЖНО: подписку на стримы делаем ДО connect и setStatus,
-// иначе событие "online" от сервера теряется.
+// AppBar: заголовок + поиск + меню (⋮).
+// ВАЖНО: подписку на стримы делаем ДО connect и setStatus.
 
 import 'dart:convert';
 import 'package:flutter/material.dart';
@@ -29,6 +29,7 @@ class _ChatScreenState extends State<ChatScreen> {
   final List<Membership> _members = [];
   final TextEditingController _textController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
+  final TextEditingController _searchController = TextEditingController();
 
   bool _isConnected = false;
   bool _isLoadingHistory = false;
@@ -39,6 +40,10 @@ class _ChatScreenState extends State<ChatScreen> {
   bool _hasMoreHistory = true;
   bool _historyLoaded = false;
 
+  // Шпаргалка: Состояние поиска
+  bool _isSearching = false;
+  String _searchQuery = '';
+
   @override
   void initState() {
     super.initState();
@@ -46,18 +51,16 @@ class _ChatScreenState extends State<ChatScreen> {
     _scrollController.addListener(_onScroll);
   }
 
-  // Шпаргалка: Обработчик прокрутки для подгрузки старых сообщений.
-  // Когда пользователь докрутил до верха — загружаем следующую страницу.
   void _onScroll() {
     if (_scrollController.position.pixels <= 50 &&
         _hasMoreHistory &&
         !_isLoadingHistory &&
-        _historyLoaded) {
+        _historyLoaded &&
+        !_isSearching) {
       _loadMoreHistory();
     }
   }
 
-  // Шпаргалка: Инициализация — получаем токен, familyId, подключаемся
   Future<void> _initChat() async {
     final authProvider = Provider.of<AuthProvider>(context, listen: false);
     final token = authProvider.accessToken;
@@ -75,19 +78,14 @@ class _ChatScreenState extends State<ChatScreen> {
         return;
       }
 
-      // Шпаргалка: Загружаем список участников через REST API
       await _loadMembers(token);
-
-      // Шпаргалка: Загружаем историю сообщений (последние 50)
       await _loadHistory(token);
 
-      // Шпаргалка: СПЕРВА подписываемся на стримы, потом подключаемся!
       _chatService.messageStream.listen((data) {
         if (mounted) {
           setState(() {
             _messages.add(ChatMessage.fromJson(data));
             _isConnected = true;
-            // Прокручиваем вниз при новом сообщении
             Future.delayed(const Duration(milliseconds: 100), () {
               _scrollToBottom();
             });
@@ -103,7 +101,6 @@ class _ChatScreenState extends State<ChatScreen> {
         }
       });
 
-      // Шпаргалка: Теперь подключаемся (await ждёт открытия канала)
       await _chatService.connect(token, familyId);
       _chatService.setStatus('online');
 
@@ -117,7 +114,6 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
-  // Шпаргалка: Загрузка участников через REST API
   Future<void> _loadMembers(String token) async {
     try {
       final members = await _apiService.getMembers(token);
@@ -132,9 +128,6 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
-  // Шпаргалка: Загрузка истории сообщений.
-  // Сервер отдаёт в обратном порядке (новые сверху),
-  // поэтому разворачиваем и вставляем в начало списка.
   Future<void> _loadHistory(String token) async {
     if (_isLoadingHistory) return;
 
@@ -147,8 +140,6 @@ class _ChatScreenState extends State<ChatScreen> {
 
       if (mounted) {
         setState(() {
-          // Разворачиваем: сервер отдал [новое, ..., старое],
-          // нам нужно [старое, ..., новое] в начале списка
           final reversed = result.messages.reversed.toList();
           _messages.insertAll(0, reversed);
           _currentPage++;
@@ -157,7 +148,6 @@ class _ChatScreenState extends State<ChatScreen> {
           _historyLoaded = true;
         });
 
-        // Прокручиваем вниз после загрузки истории
         Future.delayed(const Duration(milliseconds: 200), () {
           _scrollToBottom();
         });
@@ -167,23 +157,19 @@ class _ChatScreenState extends State<ChatScreen> {
       if (mounted) {
         setState(() {
           _isLoadingHistory = false;
-          _historyLoaded = true; // Чтобы не блокировать дальнейшие попытки
+          _historyLoaded = true;
         });
       }
     }
   }
 
-  // Шпаргалка: Подгрузка старых сообщений при прокрутке вверх
   Future<void> _loadMoreHistory() async {
     final authProvider = Provider.of<AuthProvider>(context, listen: false);
     final token = authProvider.accessToken;
-
     if (token == null) return;
-
     await _loadHistory(token);
   }
 
-  // Шпаргалка: Прокрутка вниз
   void _scrollToBottom() {
     if (_scrollController.hasClients) {
       _scrollController.animateTo(
@@ -194,7 +180,6 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
-  // Шпаргалка: Обновление статуса конкретного участника в списке
   void _updateMemberStatus(String userId, String newStatus) {
     final index = _members.indexWhere((m) => m.user == userId);
     if (index != -1) {
@@ -221,7 +206,33 @@ class _ChatScreenState extends State<ChatScreen> {
     _textController.clear();
   }
 
-  // Шпаргалка: Диалог смены своего статуса
+  void _toggleSearch() {
+    setState(() {
+      _isSearching = !_isSearching;
+      if (!_isSearching) {
+        _searchQuery = '';
+        _searchController.clear();
+      }
+    });
+  }
+
+  void _onSearchChanged(String value) {
+    setState(() {
+      _searchQuery = value;
+    });
+  }
+
+  List<ChatMessage> _getFilteredMessages() {
+    if (_searchQuery.isEmpty) return _messages;
+    final query = _searchQuery.toLowerCase();
+    return _messages
+        .where((m) =>
+            m.text.toLowerCase().contains(query) ||
+            m.senderName.toLowerCase().contains(query))
+        .toList();
+  }
+
+  // Шпаргалка: Диалог смены статуса
   void _showStatusDialog() {
     showDialog(
       context: context,
@@ -239,7 +250,6 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
-  // Шпаргалка: Плитка статуса — принимает контекст диалога
   Widget _statusTile(BuildContext dialogContext, String value, String label, IconData icon, Color color) {
     final isSelected = _myStatus == value;
     return ListTile(
@@ -260,6 +270,7 @@ class _ChatScreenState extends State<ChatScreen> {
     _chatService.dispose();
     _textController.dispose();
     _scrollController.dispose();
+    _searchController.dispose();
     super.dispose();
   }
 
@@ -272,7 +283,6 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
-  // Шпаргалка: Цвет индикатора статуса
   Color _statusColor(String status) {
     switch (status) {
       case 'online':
@@ -301,7 +311,8 @@ class _ChatScreenState extends State<ChatScreen> {
     return m.userEmail;
   }
 
-  // Шпаргалка: Виджет списка участников
+  // Шпаргалка: Виджет списка участников.
+  // Рядом с "вы" — иконка статуса, при нажатии открывается диалог смены.
   Widget _buildMembersList() {
     final onlineMembers = _members.where((m) => m.status == 'online').toList();
     final otherMembers = _members.where((m) => m.status != 'online').toList();
@@ -366,212 +377,404 @@ class _ChatScreenState extends State<ChatScreen> {
       title: Text(name + (isMe ? ' (вы)' : '')),
       subtitle: Text(_statusLabel(m.status),
           style: TextStyle(color: _statusColor(m.status), fontSize: 12)),
+      // Шпаргалка: Только для "вы" — кнопка смены статуса справа
+      trailing: isMe
+          ? IconButton(
+              icon: Icon(
+                m.status == 'online'
+                    ? Icons.circle
+                    : m.status == 'dnd'
+                        ? Icons.do_not_disturb
+                        : Icons.circle_outlined,
+                color: _statusColor(m.status),
+                size: 20,
+              ),
+              tooltip: 'Сменить статус',
+              onPressed: _showStatusDialog,
+            )
+          : null,
     );
+  }
+
+  // Шпаргалка: AppBar чата.
+  // Слева — заголовок или поле поиска.
+  // Справа — иконка поиска/закрытия + меню (⋮).
+  PreferredSizeWidget _buildAppBar() {
+    return AppBar(
+      title: _isSearching
+          ? TextField(
+              controller: _searchController,
+              autofocus: true,
+              // Шпаргалка: Явно тёмный цвет текста, чтобы было видно на любом фоне
+              style: const TextStyle(
+                color: Colors.black87,
+                fontSize: 16,
+              ),
+              cursorColor: Colors.black87,
+              decoration: const InputDecoration(
+                hintText: 'Поиск по сообщениям...',
+                hintStyle: TextStyle(color: Colors.black54),
+                border: InputBorder.none,
+                contentPadding: EdgeInsets.zero,
+                isDense: true,
+              ),
+              onChanged: _onSearchChanged,
+            )
+          : const Text('Чат'),
+      actions: [
+        IconButton(
+          icon: Icon(_isSearching ? Icons.close : Icons.search),
+          onPressed: _toggleSearch,
+        ),
+        // Шпаргалка: Меню (⋮) — приглашение, настройки, выход
+        PopupMenuButton<String>(
+          icon: const Icon(Icons.more_vert),
+          onSelected: (value) {
+            if (value == 'invite') _showInviteDialog();
+            else if (value == 'settings') {
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(content: Text('Настройки семьи — в разработке')),
+              );
+            } else if (value == 'logout') _logout();
+          },
+          itemBuilder: (context) => [
+            const PopupMenuItem(
+              value: 'invite',
+              child: Row(children: [
+                Icon(Icons.person_add, size: 20),
+                SizedBox(width: 12),
+                Text('Пригласить участника'),
+              ]),
+            ),
+            const PopupMenuItem(
+              value: 'settings',
+              child: Row(children: [
+                Icon(Icons.settings, size: 20),
+                SizedBox(width: 12),
+                Text('Настройки семьи'),
+              ]),
+            ),
+            const PopupMenuDivider(),
+            const PopupMenuItem(
+              value: 'logout',
+              child: Row(children: [
+                Icon(Icons.logout, size: 20, color: Colors.red),
+                SizedBox(width: 12),
+                Text('Выйти', style: TextStyle(color: Colors.red)),
+              ]),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  // Шпаргалка: Диалог приглашения участника
+  void _showInviteDialog() {
+    final emailController = TextEditingController();
+    bool isSending = false;
+
+    showDialog(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: const Text('Пригласить участника'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text('Введите email пользователя', style: TextStyle(fontSize: 14)),
+              const SizedBox(height: 16),
+              TextField(
+                controller: emailController,
+                keyboardType: TextInputType.emailAddress,
+                decoration: const InputDecoration(
+                  labelText: 'Email',
+                  prefixIcon: Icon(Icons.email),
+                  border: OutlineInputBorder(),
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: isSending ? null : () => Navigator.pop(dialogContext),
+              child: const Text('Отмена'),
+            ),
+            ElevatedButton(
+              onPressed: isSending
+                  ? null
+                  : () async {
+                      final email = emailController.text.trim();
+                      if (email.isEmpty || !email.contains('@')) {
+                        ScaffoldMessenger.of(dialogContext).showSnackBar(
+                          const SnackBar(content: Text('Введите корректный email')),
+                        );
+                        return;
+                      }
+                      setDialogState(() => isSending = true);
+                      try {
+                        final authProvider = Provider.of<AuthProvider>(context, listen: false);
+                        final token = authProvider.accessToken;
+                        if (token != null) {
+                          await _apiService.inviteMember(token, email);
+                          if (mounted) {
+                            Navigator.pop(dialogContext);
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(content: Text('Приглашение отправлено на $email'), backgroundColor: Colors.green),
+                            );
+                          }
+                        }
+                      } catch (e) {
+                        setDialogState(() => isSending = false);
+                        ScaffoldMessenger.of(dialogContext).showSnackBar(
+                          SnackBar(content: Text('Ошибка: ${e.toString().replaceFirst("Exception: ", "")}'), backgroundColor: Colors.red),
+                        );
+                      }
+                    },
+              child: isSending
+                  ? const SizedBox(height: 16, width: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                  : const Text('Пригласить'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // Шпаргалка: Выход из аккаунта
+  Future<void> _logout() async {
+    final authProvider = Provider.of<AuthProvider>(context, listen: false);
+    await authProvider.logout();
+    if (mounted) {
+      Navigator.of(context).pushReplacementNamed('/login');
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     if (_errorMessage != null) {
-      return Center(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(Icons.error_outline,
-                size: 64, color: Theme.of(context).colorScheme.error),
-            const SizedBox(height: 16),
-            Text(_errorMessage!, textAlign: TextAlign.center),
-            const SizedBox(height: 16),
-            ElevatedButton(onPressed: _initChat, child: const Text('Повторить')),
-          ],
+      return Scaffold(
+        appBar: AppBar(title: const Text('Чат')),
+        body: Center(
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(Icons.error_outline,
+                  size: 64, color: Theme.of(context).colorScheme.error),
+              const SizedBox(height: 16),
+              Text(_errorMessage!, textAlign: TextAlign.center),
+              const SizedBox(height: 16),
+              ElevatedButton(onPressed: _initChat, child: const Text('Повторить')),
+            ],
+          ),
         ),
       );
     }
 
-    // Шпаргалка: Адаптивный layout — на широких экранах две колонки
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final isWide = constraints.maxWidth >= 600;
+    final displayMessages = _getFilteredMessages();
 
-        return Row(
-          children: [
-            // Шпаргалка: Левая колонка — список участников.
-            if (isWide)
-              SizedBox(
-                width: 260,
-                height: constraints.maxHeight,
-                child: Container(
-                  decoration: BoxDecoration(
-                    color: Colors.grey.shade100,
-                    border: Border(right: BorderSide(color: Colors.grey.shade300)),
-                  ),
-                  child: _buildMembersList(),
-                ),
-              ),
+    return Scaffold(
+      appBar: _buildAppBar(),
+      body: LayoutBuilder(
+        builder: (context, constraints) {
+          final isWide = constraints.maxWidth >= 600;
 
-            // Шпаргалка: Правая колонка — сам чат
-            Expanded(
-              child: Column(
-                children: [
-                  // Индикатор подключения
-                  Container(
-                    padding: const EdgeInsets.all(8),
-                    color: _isConnected
-                        ? Colors.green.shade100
-                        : Colors.orange.shade100,
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        Icon(
-                          _isConnected
-                              ? Icons.check_circle
-                              : Icons.hourglass_empty,
-                          size: 16,
-                          color: _isConnected ? Colors.green : Colors.orange,
-                        ),
-                        const SizedBox(width: 8),
-                        Text(
-                          _isConnected ? 'Подключено' : 'Подключение...',
-                          style: TextStyle(
-                            color: _isConnected
-                                ? Colors.green.shade900
-                                : Colors.orange.shade900,
-                            fontSize: 12,
-                          ),
-                        ),
-                      ],
+          return Row(
+            children: [
+              if (isWide)
+                SizedBox(
+                  width: 260,
+                  height: constraints.maxHeight,
+                  child: Container(
+                    decoration: BoxDecoration(
+                      color: Colors.grey.shade100,
+                      border: Border(right: BorderSide(color: Colors.grey.shade300)),
                     ),
+                    child: _buildMembersList(),
                   ),
+                ),
 
-                  // Индикатор загрузки истории (вверху списка)
-                  if (_isLoadingHistory)
-                    const Padding(
-                      padding: EdgeInsets.all(8),
+              Expanded(
+                child: Column(
+                  children: [
+                    // Индикатор подключения
+                    Container(
+                      padding: const EdgeInsets.all(8),
+                      color: _isConnected
+                          ? Colors.green.shade100
+                          : Colors.orange.shade100,
                       child: Row(
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [
-                          SizedBox(
-                            width: 16,
-                            height: 16,
-                            child: CircularProgressIndicator(strokeWidth: 2),
+                          Icon(
+                            _isConnected
+                                ? Icons.check_circle
+                                : Icons.hourglass_empty,
+                            size: 16,
+                            color: _isConnected ? Colors.green : Colors.orange,
                           ),
-                          SizedBox(width: 8),
-                          Text('Загрузка старых сообщений...',
-                              style: TextStyle(fontSize: 12, color: Colors.grey)),
+                          const SizedBox(width: 8),
+                          Text(
+                            _isConnected ? 'Подключено' : 'Подключение...',
+                            style: TextStyle(
+                              color: _isConnected
+                                  ? Colors.green.shade900
+                                  : Colors.orange.shade900,
+                              fontSize: 12,
+                            ),
+                          ),
                         ],
                       ),
                     ),
 
-                  // Список сообщений
-                  Expanded(
-                    child: _messages.isEmpty
-                        ? Center(
-                            child: Column(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                Icon(Icons.chat_bubble_outline,
-                                    size: 64,
-                                    color: Theme.of(context)
-                                        .colorScheme
-                                        .primary
-                                        .withOpacity(0.5)),
-                                const SizedBox(height: 16),
-                                const Text('Напишите первое сообщение!'),
-                              ],
+                    // Индикатор загрузки истории
+                    if (_isLoadingHistory && !_isSearching)
+                      const Padding(
+                        padding: EdgeInsets.all(8),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(strokeWidth: 2),
                             ),
-                          )
-                        : ListView.builder(
-                            controller: _scrollController,
-                            padding: const EdgeInsets.all(16),
-                            itemCount: _messages.length,
-                            itemBuilder: (context, index) {
-                              final message = _messages[index];
-                              final isMe = message.sender == _currentUserId;
+                            SizedBox(width: 8),
+                            Text('Загрузка старых сообщений...',
+                                style: TextStyle(fontSize: 12, color: Colors.grey)),
+                          ],
+                        ),
+                      ),
 
-                              return Align(
-                                alignment: isMe
-                                    ? Alignment.centerRight
-                                    : Alignment.centerLeft,
-                                child: Container(
-                                  margin: const EdgeInsets.only(bottom: 8),
-                                  padding: const EdgeInsets.symmetric(
-                                      horizontal: 12, vertical: 8),
-                                  decoration: BoxDecoration(
-                                    color: isMe
-                                        ? Theme.of(context).colorScheme.primary
-                                        : Colors.grey.shade300,
-                                    borderRadius: BorderRadius.circular(16),
-                                  ),
+                    // Список сообщений
+                    Expanded(
+                      child: _isSearching && displayMessages.isEmpty
+                          ? Center(
+                              child: Column(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  Icon(Icons.search_off,
+                                      size: 64,
+                                      color: Theme.of(context)
+                                          .colorScheme
+                                          .primary
+                                          .withOpacity(0.5)),
+                                  const SizedBox(height: 16),
+                                  Text('Ничего не найдено по запросу "$_searchQuery"'),
+                                ],
+                              ),
+                            )
+                          : displayMessages.isEmpty
+                              ? Center(
                                   child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
+                                    mainAxisAlignment: MainAxisAlignment.center,
                                     children: [
-                                      if (!isMe)
-                                        Text(message.senderName,
-                                            style: const TextStyle(
-                                                fontSize: 12,
-                                                fontWeight: FontWeight.bold)),
-                                      Text(message.text,
-                                          style: TextStyle(
-                                              color: isMe
-                                                  ? Colors.white
-                                                  : Colors.black87)),
-                                      const SizedBox(height: 4),
-                                      Text(_formatTime(message.timestamp),
-                                          style: TextStyle(
-                                              fontSize: 10,
-                                              color: isMe
-                                                  ? Colors.white70
-                                                  : Colors.black54)),
+                                      Icon(Icons.chat_bubble_outline,
+                                          size: 64,
+                                          color: Theme.of(context)
+                                              .colorScheme
+                                              .primary
+                                              .withOpacity(0.5)),
+                                      const SizedBox(height: 16),
+                                      const Text('Напишите первое сообщение!'),
                                     ],
                                   ),
-                                ),
-                              );
-                            },
-                          ),
-                  ),
+                                )
+                              : ListView.builder(
+                                  controller: _scrollController,
+                                  padding: const EdgeInsets.all(16),
+                                  itemCount: displayMessages.length,
+                                  itemBuilder: (context, index) {
+                                    final message = displayMessages[index];
+                                    final isMe = message.sender == _currentUserId;
 
-                  // Поле ввода
-                  Container(
-                    padding: const EdgeInsets.all(8),
-                    decoration: BoxDecoration(
-                      color: Colors.white,
-                      boxShadow: [
-                        BoxShadow(
-                          color: Colors.black.withOpacity(0.1),
-                          blurRadius: 4,
-                          offset: const Offset(0, -2),
-                        ),
-                      ],
+                                    return Align(
+                                      alignment: isMe
+                                          ? Alignment.centerRight
+                                          : Alignment.centerLeft,
+                                      child: Container(
+                                        margin: const EdgeInsets.only(bottom: 8),
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 12, vertical: 8),
+                                        decoration: BoxDecoration(
+                                          color: isMe
+                                              ? Theme.of(context).colorScheme.primary
+                                              : Colors.grey.shade300,
+                                          borderRadius: BorderRadius.circular(16),
+                                        ),
+                                        child: Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          children: [
+                                            if (!isMe)
+                                              Text(message.senderName,
+                                                  style: const TextStyle(
+                                                      fontSize: 12,
+                                                      fontWeight: FontWeight.bold)),
+                                            Text(message.text,
+                                                style: TextStyle(
+                                                    color: isMe
+                                                        ? Colors.white
+                                                        : Colors.black87)),
+                                            const SizedBox(height: 4),
+                                            Text(_formatTime(message.timestamp),
+                                                style: TextStyle(
+                                                    fontSize: 10,
+                                                    color: isMe
+                                                        ? Colors.white70
+                                                        : Colors.black54)),
+                                          ],
+                                        ),
+                                      ),
+                                    );
+                                  },
+                                ),
                     ),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: TextField(
-                            controller: _textController,
-                            decoration: const InputDecoration(
-                              hintText: 'Напишите сообщение...',
-                              border: OutlineInputBorder(),
-                              contentPadding: EdgeInsets.symmetric(
-                                  horizontal: 12, vertical: 8),
+
+                    // Поле ввода (скрывается при поиске)
+                    if (!_isSearching)
+                      Container(
+                        padding: const EdgeInsets.all(8),
+                        decoration: BoxDecoration(
+                          color: Colors.white,
+                          boxShadow: [
+                            BoxShadow(
+                              color: Colors.black.withOpacity(0.1),
+                              blurRadius: 4,
+                              offset: const Offset(0, -2),
                             ),
-                            onSubmitted: (_) => _sendMessage(),
-                          ),
+                          ],
                         ),
-                        const SizedBox(width: 8),
-                        IconButton(
-                          icon: const Icon(Icons.send),
-                          color: Theme.of(context).colorScheme.primary,
-                          onPressed: _sendMessage,
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: TextField(
+                                controller: _textController,
+                                decoration: const InputDecoration(
+                                  hintText: 'Напишите сообщение...',
+                                  border: OutlineInputBorder(),
+                                  contentPadding: EdgeInsets.symmetric(
+                                      horizontal: 12, vertical: 8),
+                                ),
+                                onSubmitted: (_) => _sendMessage(),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            IconButton(
+                              icon: const Icon(Icons.send),
+                              color: Theme.of(context).colorScheme.primary,
+                              onPressed: _sendMessage,
+                            ),
+                          ],
                         ),
-                      ],
-                    ),
-                  ),
-                ],
+                      ),
+                  ],
+                ),
               ),
-            ),
-          ],
-        );
-      },
+            ],
+          );
+        },
+      ),
     );
   }
 }

@@ -1,6 +1,6 @@
 # families/views.py
 # Шпаргалка: Все REST API view для приложения families.
-# Включает: семьи, участники, инвайты, задачи, события, история чата.
+# Включает: семьи, участники, инвайты, задачи, события, история чата с поиском.
 
 from rest_framework import generics, status, permissions, serializers
 from rest_framework.response import Response
@@ -312,16 +312,16 @@ class EventDetailView(generics.RetrieveUpdateDestroyAPIView):
 
 
 # ==========================================
-# ИСТОРИЯ ЧАТА (НОВОЕ)
+# ИСТОРИЯ ЧАТА С ПОИСКОМ
 # ==========================================
 
 class ChatHistoryView(generics.ListAPIView):
     """
-    Шпаргалка: Получение истории сообщений чата с пагинацией.
-    GET /api/families/chat/history/?page=1
+    Шпаргалка: Получение истории сообщений чата с пагинацией и поиском.
+    GET /api/families/chat/history/?page=1&q=текст
     
-    Отдаёт сообщения в обратном хронологическом порядке (новые сверху),
-    чтобы клиент мог подгружать старые при прокрутке вверх.
+    Параметр q (опциональный) - поиск по содержимому сообщений (case-insensitive).
+    Отдаёт сообщения в обратном хронологическом порядке (новые сверху).
     """
     serializer_class = ChatMessageSerializer
     permission_classes = [permissions.IsAuthenticated]
@@ -336,7 +336,14 @@ class ChatHistoryView(generics.ListAPIView):
         if not user_membership:
             return ChatMessage.objects.none()
         
-        # Обратный порядок — новые сверху
-        return ChatMessage.objects.filter(
+        queryset = ChatMessage.objects.filter(
             family=user_membership.family
-        ).order_by('-created_at')
+        )
+        
+        # Шпаргалка: Поиск по содержимому сообщений
+        search_query = self.request.query_params.get('q', '').strip()
+        if search_query:
+            queryset = queryset.filter(content__icontains=search_query)
+        
+        # Обратный порядок — новые сверху
+        return queryset.order_by('-created_at')

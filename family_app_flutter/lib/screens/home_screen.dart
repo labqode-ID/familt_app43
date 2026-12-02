@@ -1,6 +1,7 @@
 // lib/screens/home_screen.dart
-// Шпаргалка: Главный экран. Вкладка "Участники" удалена, 
-// список участников теперь встроен в экран Чата.
+// Шпаргалка: Главный экран. Вкладка "Участники" удалена.
+// ВАЖНО: для вкладки Чат AppBar = null, потому что ChatScreen
+// рисует свой AppBar с поиском. Для Задач/Событий AppBar общий.
 
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
@@ -22,7 +23,6 @@ class _HomeScreenState extends State<HomeScreen> {
   int _currentIndex = 0;
   final ApiService _apiService = ApiService();
 
-  // Шпаргалка: Осталось только 3 вкладки
   final List<String> _titles = ['Чат', 'Задачи', 'События'];
 
   final List<Widget> _screens = [
@@ -112,26 +112,32 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   Widget build(BuildContext context) {
+    // Шпаргалка: AppBar нужен только для Задач и Событий.
+    // Для Чата (индекс 0) AppBar = null — ChatScreen рисует свой.
+    final showAppBar = _currentIndex != 0;
+
     return Scaffold(
-      appBar: AppBar(
-        title: Text(_titles[_currentIndex]),
-        actions: [
-          PopupMenuButton<String>(
-            icon: const Icon(Icons.more_vert),
-            onSelected: (value) {
-              if (value == 'invite') _showInviteDialog();
-              else if (value == 'settings') ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Настройки семьи — в разработке')));
-              else if (value == 'logout') _logout();
-            },
-            itemBuilder: (context) => [
-              const PopupMenuItem(value: 'invite', child: Row(children: [Icon(Icons.person_add, size: 20), SizedBox(width: 12), Text('Пригласить участника')])),
-              const PopupMenuItem(value: 'settings', child: Row(children: [Icon(Icons.settings, size: 20), SizedBox(width: 12), Text('Настройки семьи')])),
-              const PopupMenuDivider(),
-              const PopupMenuItem(value: 'logout', child: Row(children: [Icon(Icons.logout, size: 20, color: Colors.red), SizedBox(width: 12), Text('Выйти', style: TextStyle(color: Colors.red))])),
-            ],
-          ),
-        ],
-      ),
+      appBar: showAppBar
+          ? AppBar(
+              title: Text(_titles[_currentIndex]),
+              actions: [
+                PopupMenuButton<String>(
+                  icon: const Icon(Icons.more_vert),
+                  onSelected: (value) {
+                    if (value == 'invite') _showInviteDialog();
+                    else if (value == 'settings') ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Настройки семьи — в разработке')));
+                    else if (value == 'logout') _logout();
+                  },
+                  itemBuilder: (context) => [
+                    const PopupMenuItem(value: 'invite', child: Row(children: [Icon(Icons.person_add, size: 20), SizedBox(width: 12), Text('Пригласить участника')])),
+                    const PopupMenuItem(value: 'settings', child: Row(children: [Icon(Icons.settings, size: 20), SizedBox(width: 12), Text('Настройки семьи')])),
+                    const PopupMenuDivider(),
+                    const PopupMenuItem(value: 'logout', child: Row(children: [Icon(Icons.logout, size: 20, color: Colors.red), SizedBox(width: 12), Text('Выйти', style: TextStyle(color: Colors.red))])),
+                  ],
+                ),
+              ],
+            )
+          : null,
       body: _screens[_currentIndex],
       bottomNavigationBar: NavigationBar(
         selectedIndex: _currentIndex,
