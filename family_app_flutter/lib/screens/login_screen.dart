@@ -1,10 +1,16 @@
 // lib/screens/login_screen.dart
-// Шпаргалка: Экран входа в приложение
+// Шпаргалка: Экран входа в приложение.
+// После успешного логина проверяем наличие семьи:
+// - Если есть семья → HomeScreen
+// - Если нет семьи → CreateFamilyScreen
 
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../providers/auth_provider.dart';
+import '../services/api_service.dart';
 import 'home_screen.dart';
+import 'register_screen.dart';
+import 'create_family_screen.dart';
 
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
@@ -17,6 +23,7 @@ class _LoginScreenState extends State<LoginScreen> {
   final _emailController = TextEditingController();
   final _passwordController = TextEditingController();
   final _formKey = GlobalKey<FormState>();
+  final ApiService _apiService = ApiService();
 
   @override
   void dispose() {
@@ -26,18 +33,40 @@ class _LoginScreenState extends State<LoginScreen> {
   }
 
   void _login() async {
-    if (_formKey.currentState!.validate()) {
-      final authProvider = Provider.of<AuthProvider>(context, listen: false);
-      
-      final success = await authProvider.login(
-        _emailController.text.trim(),
-        _passwordController.text,
-      );
+    if (!_formKey.currentState!.validate()) return;
 
-      if (success && mounted) {
-        Navigator.of(context).pushReplacement(
-          MaterialPageRoute(builder: (_) => const HomeScreen()),
-        );
+    final authProvider = Provider.of<AuthProvider>(context, listen: false);
+    final success = await authProvider.login(
+      _emailController.text.trim(),
+      _passwordController.text,
+    );
+
+    if (success && mounted) {
+      // Шпаргалка: После успешного логина проверяем наличие семьи
+      final token = authProvider.accessToken;
+      if (token != null) {
+        try {
+          final families = await _apiService.getFamilies(token);
+          if (mounted) {
+            if (families.isNotEmpty) {
+              // Семья есть → идём на главный экран
+              Navigator.of(context).pushReplacement(
+                MaterialPageRoute(builder: (_) => const HomeScreen()),
+              );
+            } else {
+              // Семьи нет → идём на создание семьи
+              Navigator.of(context).pushReplacement(
+                MaterialPageRoute(builder: (_) => const CreateFamilyScreen()),
+              );
+            }
+          }
+        } catch (e) {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(content: Text('Ошибка проверки семьи: $e')),
+            );
+          }
+        }
       }
     }
   }
@@ -57,7 +86,6 @@ class _LoginScreenState extends State<LoginScreen> {
                 mainAxisAlignment: MainAxisAlignment.center,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  // Логотип
                   Icon(
                     Icons.family_restroom,
                     size: 80,
@@ -72,8 +100,6 @@ class _LoginScreenState extends State<LoginScreen> {
                     ),
                   ),
                   const SizedBox(height: 48),
-
-                  // Поле Email
                   TextFormField(
                     controller: _emailController,
                     keyboardType: TextInputType.emailAddress,
@@ -93,8 +119,6 @@ class _LoginScreenState extends State<LoginScreen> {
                     },
                   ),
                   const SizedBox(height: 16),
-
-                  // Поле Password
                   TextFormField(
                     controller: _passwordController,
                     obscureText: true,
@@ -110,8 +134,6 @@ class _LoginScreenState extends State<LoginScreen> {
                       return null;
                     },
                   ),
-
-                  // Сообщение об ошибке
                   if (authProvider.errorMessage != null) ...[
                     const SizedBox(height: 16),
                     Text(
@@ -120,10 +142,7 @@ class _LoginScreenState extends State<LoginScreen> {
                       textAlign: TextAlign.center,
                     ),
                   ],
-
                   const SizedBox(height: 24),
-
-                  // Кнопка входа
                   ElevatedButton(
                     onPressed: authProvider.isLoading ? null : _login,
                     style: ElevatedButton.styleFrom(
@@ -139,6 +158,21 @@ class _LoginScreenState extends State<LoginScreen> {
                             'Войти',
                             style: TextStyle(fontSize: 16),
                           ),
+                  ),
+                  const SizedBox(height: 16),
+                  OutlinedButton(
+                    onPressed: () {
+                      Navigator.of(context).push(
+                        MaterialPageRoute(builder: (_) => const RegisterScreen()),
+                      );
+                    },
+                    style: OutlinedButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(vertical: 16),
+                    ),
+                    child: const Text(
+                      'Создать аккаунт',
+                      style: TextStyle(fontSize: 16),
+                    ),
                   ),
                 ],
               ),

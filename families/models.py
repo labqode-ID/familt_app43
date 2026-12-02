@@ -35,6 +35,13 @@ class Membership(BaseModel):
         ('viewer', 'Наблюдатель'),
     )
     
+    # Шпаргалка: Статусы присутствия в чате
+    STATUS_CHOICES = (
+        ('online', 'Онлайн'),
+        ('offline', 'Оффлайн'),
+        ('dnd', 'Не беспокоить'),
+    )
+    
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.CASCADE,
@@ -51,6 +58,10 @@ class Membership(BaseModel):
     nickname = models.CharField(max_length=50, blank=True, verbose_name='Никнейм в семье')
     joined_at = models.DateTimeField(auto_now_add=True, verbose_name='Дата вступления')
     is_active = models.BooleanField(default=True, verbose_name='Активен')
+    
+    # Шпаргалка: Поля для трекинга статуса в чате
+    status = models.CharField(max_length=10, choices=STATUS_CHOICES, default='offline', verbose_name='Статус')
+    last_seen = models.DateTimeField(auto_now=True, verbose_name='Был в сети')
     
     class Meta:
         verbose_name = 'Участник семьи'

@@ -9,21 +9,15 @@ import '../models/task_models.dart';
 import '../models/event_models.dart';
 
 class ApiService {
-  // Шпаргалка: URL Django API в Codespaces (публичный HTTPS-домен)
   static const String baseUrl =
       'https://bug-free-space-spork-jr9x7656x7vgc56j5-8000.app.github.dev';
 
-  // Шпаргалка: Логин — возвращает access + refresh токены
   Future<TokenResponse> login(String email, String password) async {
     final response = await http.post(
       Uri.parse('$baseUrl/api/auth/token/'),
       headers: {'Content-Type': 'application/json'},
-      body: jsonEncode({
-        'email': email,
-        'password': password,
-      }),
+      body: jsonEncode({'email': email, 'password': password}),
     );
-
     if (response.statusCode == 200) {
       return TokenResponse.fromJson(jsonDecode(response.body));
     } else {
@@ -31,7 +25,6 @@ class ApiService {
     }
   }
 
-  // Шпаргалка: Регистрация нового пользователя
   Future<RegisterResponse> register(
       String email, String password, String firstName) async {
     final response = await http.post(
@@ -43,7 +36,6 @@ class ApiService {
         'first_name': firstName,
       }),
     );
-
     if (response.statusCode == 201) {
       return RegisterResponse.fromJson(jsonDecode(response.body));
     } else {
@@ -51,7 +43,6 @@ class ApiService {
     }
   }
 
-  // Шпаргалка: Список семей пользователя
   Future<List<dynamic>> getFamilies(String token) async {
     final response = await http.get(
       Uri.parse('$baseUrl/api/families/'),
@@ -60,7 +51,6 @@ class ApiService {
         'Authorization': 'Bearer $token',
       },
     );
-
     if (response.statusCode == 200) {
       final data = jsonDecode(response.body);
       return data['results'] ?? data;
@@ -69,7 +59,27 @@ class ApiService {
     }
   }
 
-  // Шпаргалка: Получение ID первой семьи пользователя (для чата)
+  Future<Map<String, dynamic>> createFamily(
+      String token, String name, String? description) async {
+    final body = {'name': name};
+    if (description != null && description.isNotEmpty) {
+      body['description'] = description;
+    }
+    final response = await http.post(
+      Uri.parse('$baseUrl/api/families/'),
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer $token',
+      },
+      body: jsonEncode(body),
+    );
+    if (response.statusCode == 201) {
+      return jsonDecode(response.body);
+    } else {
+      throw Exception('Ошибка создания семьи: ${response.body}');
+    }
+  }
+
   Future<String?> getFamilyId(String token) async {
     final families = await getFamilies(token);
     if (families.isNotEmpty) {
@@ -78,7 +88,6 @@ class ApiService {
     return null;
   }
 
-  // Шпаргалка: Список участников семьи
   Future<List<Membership>> getMembers(String token) async {
     final response = await http.get(
       Uri.parse('$baseUrl/api/families/members/'),
@@ -87,7 +96,6 @@ class ApiService {
         'Authorization': 'Bearer $token',
       },
     );
-
     if (response.statusCode == 200) {
       final data = jsonDecode(response.body);
       final List<dynamic> results = data['results'] ?? data;
@@ -97,7 +105,21 @@ class ApiService {
     }
   }
 
-  // Шпаргалка: Список задач
+  // Шпаргалка: Приглашение участника по email
+  Future<void> inviteMember(String token, String email) async {
+    final response = await http.post(
+      Uri.parse('$baseUrl/api/families/invite/'),
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer $token',
+      },
+      body: jsonEncode({'email': email}),
+    );
+    if (response.statusCode != 200 && response.statusCode != 201) {
+      throw Exception('Ошибка приглашения: ${response.body}');
+    }
+  }
+
   Future<List<Task>> getTasks(String token) async {
     final response = await http.get(
       Uri.parse('$baseUrl/api/families/tasks/'),
@@ -106,7 +128,6 @@ class ApiService {
         'Authorization': 'Bearer $token',
       },
     );
-
     if (response.statusCode == 200) {
       final data = jsonDecode(response.body);
       final List<dynamic> results = data['results'] ?? data;
@@ -116,7 +137,6 @@ class ApiService {
     }
   }
 
-  // Шпаргалка: Создание задачи
   Future<Task> createTask(String token, String title, String description) async {
     final response = await http.post(
       Uri.parse('$baseUrl/api/families/tasks/'),
@@ -130,7 +150,6 @@ class ApiService {
         'status': 'pending',
       }),
     );
-
     if (response.statusCode == 201) {
       return Task.fromJson(jsonDecode(response.body));
     } else {
@@ -138,8 +157,8 @@ class ApiService {
     }
   }
 
-  // Шпаргалка: Обновление статуса задачи (pending / in_progress / done)
-  Future<Task> updateTaskStatus(String token, String taskId, String status) async {
+  Future<Task> updateTaskStatus(
+      String token, String taskId, String status) async {
     final response = await http.patch(
       Uri.parse('$baseUrl/api/families/tasks/$taskId/'),
       headers: {
@@ -148,7 +167,6 @@ class ApiService {
       },
       body: jsonEncode({'status': status}),
     );
-
     if (response.statusCode == 200) {
       return Task.fromJson(jsonDecode(response.body));
     } else {
@@ -156,7 +174,6 @@ class ApiService {
     }
   }
 
-  // Шпаргалка: Список событий
   Future<List<Event>> getEvents(String token) async {
     final response = await http.get(
       Uri.parse('$baseUrl/api/families/events/'),
@@ -165,7 +182,6 @@ class ApiService {
         'Authorization': 'Bearer $token',
       },
     );
-
     if (response.statusCode == 200) {
       final data = jsonDecode(response.body);
       final List<dynamic> results = data['results'] ?? data;
@@ -175,7 +191,6 @@ class ApiService {
     }
   }
 
-  // Шпаргалка: Создание нового события
   Future<Event> createEvent(
     String token,
     String title,
@@ -198,7 +213,6 @@ class ApiService {
         'location': location,
       }),
     );
-
     if (response.statusCode == 201) {
       return Event.fromJson(jsonDecode(response.body));
     } else {

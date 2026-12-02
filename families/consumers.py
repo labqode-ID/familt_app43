@@ -1,5 +1,5 @@
 # families/consumers.py
-# Шпаргалка: WebSocket обработчик для семейного чата с поддержкой JWT
+# Шпаргалка: WebSocket обработчик для семейного чата с поддержкой JWT и статусов
 
 import json
 from channels.generic.websocket import AsyncJsonWebsocketConsumer
@@ -8,8 +8,10 @@ from .models import Family, Membership, ChatMessage
 from django.contrib.auth import get_user_model
 from rest_framework_simplejwt.tokens import AccessToken
 from rest_framework_simplejwt.exceptions import TokenError
+from django.utils import timezone
 
 User = get_user_model()
+
 
 class FamilyChatConsumer(AsyncJsonWebsocketConsumer):
     """Обрабатывает подключения, сообщения и отключения в чате семьи"""
@@ -30,7 +32,7 @@ class FamilyChatConsumer(AsyncJsonWebsocketConsumer):
         self.user = await self.get_user_from_token(token)
         
         if not self.user or self.user.is_anonymous:
-            await self.close() # Отклоняем подключение без валидного токена
+            await self.close()
             return
 
         # Проверяем, состоит ли пользователь в этой семье
@@ -39,17 +41,32 @@ class FamilyChatConsumer(AsyncJsonWebsocketConsumer):
             await self.close()
             return
 
-        # Подключаемся к группе чата этой семьи (Redis управляет группами)
+        # Подключаемся к группе чата этой семьи
         await self.channel_layer.group_add(self.group_name, self.channel_name)
         await self.accept()
+
+        # Шпаргалка: Устанавливаем статус "онлайн" при подключении
+        await self.set_online_status()
 
     async def disconnect(self, close_code):
         # Отключаемся от группы при разрыве соединения
         await self.channel_layer.group_discard(self.group_name, self.channel_name)
+        
+        # Шпаргалка: Устанавливаем статус "оффлайн" при отключении
+        if hasattr(self, 'user') and self.user:
+            await self.set_offline_status()
 
     async def receive_json(self, content, **kwargs):
         """Шпаргалка: Получение сообщения от клиента"""
         message_type = content.get('type', 'text')
+        
+        # Шпаргалка: Обработка смены статуса вручную (например, "Не беспокоить")
+        if message_type == 'status_change':
+            new_status = content.get('status')
+            if new_status in ['online', 'offline', 'dnd']:
+                await self.update_status(new_status)
+            return
+
         text_content = content.get('content', '')
 
         if not text_content and message_type == 'text':
@@ -78,6 +95,51 @@ class FamilyChatConsumer(AsyncJsonWebsocketConsumer):
         """Шпаргалка: Отправка полученного сообщения клиенту через WebSocket"""
         await self.send_json(event['message'])
 
+    async def user_status_changed(self, event):
+        """Шпаргалка: Рассылка обновления статуса всем в чате"""
+        await self.send_json({
+            'type': 'status_update',
+            'user_id': event['user_id'],
+            'status': event['status']
+        })
+
+    # --- Методы управления статусами ---
+
+    async def set_online_status(self):
+        """Шпаргалка: Ставит онлайн и уведомляет группу"""
+        membership = await self.get_membership()
+        if membership:
+            membership.status = 'online'
+            await self.save_membership(membership)
+            await self.notify_status_change('online')
+
+    async def set_offline_status(self):
+        """Шпаргалка: Ставит оффлайн и уведомляет группу"""
+        membership = await self.get_membership()
+        if membership:
+            membership.status = 'offline'
+            await self.save_membership(membership)
+            await self.notify_status_change('offline')
+
+    async def update_status(self, new_status):
+        """Шпаргалка: Ручная смена статуса (например, DND)"""
+        membership = await self.get_membership()
+        if membership:
+            membership.status = new_status
+            await self.save_membership(membership)
+            await self.notify_status_change(new_status)
+
+    async def notify_status_change(self, new_status):
+        """Шпаргалка: Отправляет всем в группе уведомление о смене статуса"""
+        await self.channel_layer.group_send(
+            self.group_name,
+            {
+                'type': 'user_status_changed',
+                'user_id': str(self.user.id),
+                'status': new_status
+            }
+        )
+
     # --- Синхронные методы для работы с БД ---
 
     @database_sync_to_async
@@ -96,6 +158,16 @@ class FamilyChatConsumer(AsyncJsonWebsocketConsumer):
         return Membership.objects.filter(
             user=self.user, family_id=self.family_id, is_active=True
         ).exists()
+
+    @database_sync_to_async
+    def get_membership(self):
+        return Membership.objects.filter(
+            user=self.user, family_id=self.family_id
+        ).first()
+
+    @database_sync_to_async
+    def save_membership(self, membership):
+        membership.save(update_fields=['status', 'last_seen'])
 
     @database_sync_to_async
     def save_message(self, content, message_type):
