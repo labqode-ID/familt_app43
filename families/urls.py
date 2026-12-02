@@ -1,11 +1,14 @@
 # families/urls.py
+# Шпаргалка: URL-маршруты для приложения families.
+# Добавлен маршрут для истории чата.
 
 from django.urls import path
 from .views import (
     FamilyListCreateView, FamilyInviteCreateView, FamilyJoinView,
     FamilyMemberListView, FamilyMemberUpdateView, FamilyMemberDestroyView,
     TaskListCreateView, TaskDetailView,
-    EventListCreateView, EventDetailView
+    EventListCreateView, EventDetailView,
+    ChatHistoryView
 )
 
 urlpatterns = [
@@ -26,4 +29,7 @@ urlpatterns = [
     # === СОБЫТИЯ (EVENTS) ===
     path('events/', EventListCreateView.as_view(), name='event_list_create'),
     path('events/<uuid:pk>/', EventDetailView.as_view(), name='event_detail'),
+    
+    # === ИСТОРИЯ ЧАТА (НОВОЕ) ===
+    path('chat/history/', ChatHistoryView.as_view(), name='chat_history'),
 ]

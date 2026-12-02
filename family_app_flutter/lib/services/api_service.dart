@@ -7,6 +7,7 @@ import '../models/auth_models.dart';
 import '../models/membership_models.dart';
 import '../models/task_models.dart';
 import '../models/event_models.dart';
+import '../models/chat_models.dart';
 
 class ApiService {
   static const String baseUrl =
@@ -219,4 +220,34 @@ class ApiService {
       throw Exception('Ошибка создания события: ${response.body}');
     }
   }
+
+  // Шпаргалка: Новый метод для получения истории чата с пагинацией.
+  // Возвращает (messages, hasMore) — список сообщений и флаг "есть ли ещё".
+  Future<ChatHistoryResult> getChatHistory(String token, {int page = 1}) async {
+    final response = await http.get(
+      Uri.parse('$baseUrl/api/families/chat/history/?page=$page'),
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer $token',
+      },
+    );
+    if (response.statusCode == 200) {
+      final data = jsonDecode(response.body);
+      final List<dynamic> results = data['results'] ?? data;
+      final messages = results.map((json) => ChatMessage.fromJson(json)).toList();
+      // Если пришло меньше 50 — значит это последняя страница
+      final hasMore = results.length >= 50;
+      return ChatHistoryResult(messages: messages, hasMore: hasMore);
+    } else {
+      throw Exception('Ошибка получения истории чата: ${response.body}');
+    }
+  }
+}
+
+// Шпаргалка: Результат запроса истории чата
+class ChatHistoryResult {
+  final List<ChatMessage> messages;
+  final bool hasMore;
+
+  ChatHistoryResult({required this.messages, required this.hasMore});
 }

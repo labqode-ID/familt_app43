@@ -1,11 +1,9 @@
 // lib/screens/chat_screen.dart
-// Шпаргалка: Двухколоночный экран чата.
+// Шпаргалка: Двухколоночный экран чата с историей сообщений.
 // Слева: список участников со статусами (online/offline/dnd).
-// Справа: переписка в реальном времени.
+// Справа: переписка в реальном времени + загрузка истории.
 // ВАЖНО: подписку на стримы делаем ДО connect и setStatus,
 // иначе событие "online" от сервера теряется.
-// ВАЖНО: левая колонка обёрнута в SizedBox(height: constraints.maxHeight),
-// чтобы избежать overflow.
 
 import 'dart:convert';
 import 'package:flutter/material.dart';
@@ -30,16 +28,33 @@ class _ChatScreenState extends State<ChatScreen> {
   final List<ChatMessage> _messages = [];
   final List<Membership> _members = [];
   final TextEditingController _textController = TextEditingController();
+  final ScrollController _scrollController = ScrollController();
 
   bool _isConnected = false;
+  bool _isLoadingHistory = false;
   String? _errorMessage;
   String? _currentUserId;
   String _myStatus = 'online';
+  int _currentPage = 1;
+  bool _hasMoreHistory = true;
+  bool _historyLoaded = false;
 
   @override
   void initState() {
     super.initState();
     _initChat();
+    _scrollController.addListener(_onScroll);
+  }
+
+  // Шпаргалка: Обработчик прокрутки для подгрузки старых сообщений.
+  // Когда пользователь докрутил до верха — загружаем следующую страницу.
+  void _onScroll() {
+    if (_scrollController.position.pixels <= 50 &&
+        _hasMoreHistory &&
+        !_isLoadingHistory &&
+        _historyLoaded) {
+      _loadMoreHistory();
+    }
   }
 
   // Шпаргалка: Инициализация — получаем токен, familyId, подключаемся
@@ -63,13 +78,19 @@ class _ChatScreenState extends State<ChatScreen> {
       // Шпаргалка: Загружаем список участников через REST API
       await _loadMembers(token);
 
+      // Шпаргалка: Загружаем историю сообщений (последние 50)
+      await _loadHistory(token);
+
       // Шпаргалка: СПЕРВА подписываемся на стримы, потом подключаемся!
-      // Иначе событие online от сервера придёт раньше слушателя и потеряется.
       _chatService.messageStream.listen((data) {
         if (mounted) {
           setState(() {
             _messages.add(ChatMessage.fromJson(data));
             _isConnected = true;
+            // Прокручиваем вниз при новом сообщении
+            Future.delayed(const Duration(milliseconds: 100), () {
+              _scrollToBottom();
+            });
           });
         }
       });
@@ -111,10 +132,70 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
+  // Шпаргалка: Загрузка истории сообщений.
+  // Сервер отдаёт в обратном порядке (новые сверху),
+  // поэтому разворачиваем и вставляем в начало списка.
+  Future<void> _loadHistory(String token) async {
+    if (_isLoadingHistory) return;
+
+    setState(() {
+      _isLoadingHistory = true;
+    });
+
+    try {
+      final result = await _apiService.getChatHistory(token, page: _currentPage);
+
+      if (mounted) {
+        setState(() {
+          // Разворачиваем: сервер отдал [новое, ..., старое],
+          // нам нужно [старое, ..., новое] в начале списка
+          final reversed = result.messages.reversed.toList();
+          _messages.insertAll(0, reversed);
+          _currentPage++;
+          _hasMoreHistory = result.hasMore;
+          _isLoadingHistory = false;
+          _historyLoaded = true;
+        });
+
+        // Прокручиваем вниз после загрузки истории
+        Future.delayed(const Duration(milliseconds: 200), () {
+          _scrollToBottom();
+        });
+      }
+    } catch (e) {
+      print('Ошибка загрузки истории: $e');
+      if (mounted) {
+        setState(() {
+          _isLoadingHistory = false;
+          _historyLoaded = true; // Чтобы не блокировать дальнейшие попытки
+        });
+      }
+    }
+  }
+
+  // Шпаргалка: Подгрузка старых сообщений при прокрутке вверх
+  Future<void> _loadMoreHistory() async {
+    final authProvider = Provider.of<AuthProvider>(context, listen: false);
+    final token = authProvider.accessToken;
+
+    if (token == null) return;
+
+    await _loadHistory(token);
+  }
+
+  // Шпаргалка: Прокрутка вниз
+  void _scrollToBottom() {
+    if (_scrollController.hasClients) {
+      _scrollController.animateTo(
+        _scrollController.position.maxScrollExtent,
+        duration: const Duration(milliseconds: 300),
+        curve: Curves.easeOut,
+      );
+    }
+  }
+
   // Шпаргалка: Обновление статуса конкретного участника в списке
   void _updateMemberStatus(String userId, String newStatus) {
-    print('[WS] status_update: userId=$userId status=$newStatus');
-    print('[WS] members: ${_members.map((m) => m.user).toList()}');
     final index = _members.indexWhere((m) => m.user == userId);
     if (index != -1) {
       final old = _members[index];
@@ -130,8 +211,6 @@ class _ChatScreenState extends State<ChatScreen> {
         status: newStatus,
         lastSeen: DateTime.now().toIso8601String(),
       );
-    } else {
-      print('[WS] УЧАСТНИК НЕ НАЙДЕН для userId=$userId');
     }
   }
 
@@ -180,6 +259,7 @@ class _ChatScreenState extends State<ChatScreen> {
     _chatService.setStatus('offline');
     _chatService.dispose();
     _textController.dispose();
+    _scrollController.dispose();
     super.dispose();
   }
 
@@ -315,7 +395,6 @@ class _ChatScreenState extends State<ChatScreen> {
         return Row(
           children: [
             // Шпаргалка: Левая колонка — список участников.
-            // ВАЖНО: SizedBox ограничивает высоту, иначе Expanded внутри Column ломается.
             if (isWide)
               SizedBox(
                 width: 260,
@@ -363,6 +442,25 @@ class _ChatScreenState extends State<ChatScreen> {
                     ),
                   ),
 
+                  // Индикатор загрузки истории (вверху списка)
+                  if (_isLoadingHistory)
+                    const Padding(
+                      padding: EdgeInsets.all(8),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          ),
+                          SizedBox(width: 8),
+                          Text('Загрузка старых сообщений...',
+                              style: TextStyle(fontSize: 12, color: Colors.grey)),
+                        ],
+                      ),
+                    ),
+
                   // Список сообщений
                   Expanded(
                     child: _messages.isEmpty
@@ -382,6 +480,7 @@ class _ChatScreenState extends State<ChatScreen> {
                             ),
                           )
                         : ListView.builder(
+                            controller: _scrollController,
                             padding: const EdgeInsets.all(16),
                             itemCount: _messages.length,
                             itemBuilder: (context, index) {

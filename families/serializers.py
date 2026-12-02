@@ -1,13 +1,13 @@
 # families/serializers.py
 # Шпаргалка: Сериализаторы для семей, участников, задач, событий и чата.
-# ВАЖНО: MembershipSerializer должен включать status и last_seen для трекинга присутствия.
+# ВАЖНО: FamilySerializer НЕ содержит description — такого поля нет в модели.
 
 from rest_framework import serializers
 from .models import Family, Membership, FamilyInvite, Event, Task, ChatMessage
 
 
 class FamilySerializer(serializers.ModelSerializer):
-    """Шпаргалка: Сериализатор семьи"""
+    """Шпаргалка: Сериализатор семьи. Без description — его нет в модели."""
     class Meta:
         model = Family
         fields = ('id', 'name', 'created_at', 'updated_at')
@@ -21,7 +21,6 @@ class MembershipSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Membership
-        # Шпаргалка: Добавили status и last_seen
         fields = ('id', 'user', 'user_email', 'user_display_name', 'nickname', 'role', 'joined_at', 'is_active', 'status', 'last_seen')
         read_only_fields = ('id', 'user', 'joined_at', 'is_active')
 
