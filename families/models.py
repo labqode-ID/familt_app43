@@ -1,5 +1,6 @@
 # families/models.py
-# Модели для семей, участников, инвайтов, событий, задач и чата
+# Шпаргалка: Модели для семей, участников, инвайтов, событий, задач и чата.
+# ВАЖНО: ChatMessage теперь имеет поле read_by для отслеживания прочтения.
 
 from django.db import models
 from django.conf import settings
@@ -7,10 +8,7 @@ from core.models import BaseModel
 
 
 class Family(BaseModel):
-    """
-    Модель семьи.
-    Группа пользователей, объединённых общим пространством.
-    """
+    """Модель семьи."""
     name = models.CharField(max_length=100, verbose_name='Название семьи')
     
     class Meta:
@@ -23,10 +21,7 @@ class Family(BaseModel):
 
 
 class Membership(BaseModel):
-    """
-    Связь пользователя с семьёй (участие в семье).
-    Определяет роль пользователя в семье.
-    """
+    """Связь пользователя с семьёй."""
     ROLE_CHOICES = (
         ('admin', 'Администратор'),
         ('owner', 'Владелец'),
@@ -35,7 +30,6 @@ class Membership(BaseModel):
         ('viewer', 'Наблюдатель'),
     )
     
-    # Шпаргалка: Статусы присутствия в чате
     STATUS_CHOICES = (
         ('online', 'Онлайн'),
         ('offline', 'Оффлайн'),
@@ -58,8 +52,6 @@ class Membership(BaseModel):
     nickname = models.CharField(max_length=50, blank=True, verbose_name='Никнейм в семье')
     joined_at = models.DateTimeField(auto_now_add=True, verbose_name='Дата вступления')
     is_active = models.BooleanField(default=True, verbose_name='Активен')
-    
-    # Шпаргалка: Поля для трекинга статуса в чате
     status = models.CharField(max_length=10, choices=STATUS_CHOICES, default='offline', verbose_name='Статус')
     last_seen = models.DateTimeField(auto_now=True, verbose_name='Был в сети')
     
@@ -74,9 +66,7 @@ class Membership(BaseModel):
 
 
 class FamilyInvite(BaseModel):
-    """
-    Приглашение в семью (одноразовая или многоразовая ссылка).
-    """
+    """Приглашение в семью."""
     family = models.ForeignKey('Family', on_delete=models.CASCADE, related_name='invites', verbose_name='Семья')
     code = models.CharField(max_length=64, unique=True, db_index=True, verbose_name='Код приглашения')
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='created_invites', verbose_name='Создатель')
@@ -105,9 +95,7 @@ class FamilyInvite(BaseModel):
 
 
 class Event(BaseModel):
-    """
-    Событие в календаре семьи (день рождения, экзамен, секция и т.д.).
-    """
+    """Событие в календаре семьи."""
     family = models.ForeignKey('Family', on_delete=models.CASCADE, related_name='events', verbose_name='Семья')
     title = models.CharField(max_length=200, verbose_name='Название')
     description = models.TextField(blank=True, verbose_name='Описание')
@@ -129,9 +117,7 @@ class Event(BaseModel):
 
 
 class Task(BaseModel):
-    """
-    Шпаргалка: Модель семейной задачи.
-    """
+    """Модель семейной задачи."""
     STATUS_CHOICES = (
         ('pending', 'В ожидании'),
         ('in_progress', 'В процессе'),
@@ -158,47 +144,43 @@ class Task(BaseModel):
 class ChatMessage(BaseModel):
     """
     Шпаргалка: Модель сообщения в семейном чате.
-    Хранит историю переписки, чтобы новые участники или переподключившиеся 
-    пользователи могли загрузить последние сообщения.
+    read_by — пользователи, которые прочитали сообщение (для статусов ✓✓).
     """
     MESSAGE_TYPE_CHOICES = (
         ('text', 'Текст'),
-        ('system', 'Системное'),  # Например: "Пользователь присоединился к чату"
+        ('system', 'Системное'),
     )
 
-    # Семья, к которой относится чат
     family = models.ForeignKey(
         'Family',
         on_delete=models.CASCADE,
         related_name='chat_messages',
         verbose_name='Семья'
     )
-
-    # Отправитель сообщения
     sender = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.CASCADE,
         related_name='sent_messages',
         verbose_name='Отправитель'
     )
-
-    # Текст сообщения
-    content = models.TextField(
-        verbose_name='Текст сообщения'
-    )
-
-    # Тип сообщения
+    content = models.TextField(verbose_name='Текст сообщения')
     message_type = models.CharField(
         max_length=10,
         choices=MESSAGE_TYPE_CHOICES,
         default='text',
         verbose_name='Тип сообщения'
     )
+    # Шпаргалка: Кто прочитал сообщение (для ✓✓ синего)
+    read_by = models.ManyToManyField(
+        settings.AUTH_USER_MODEL,
+        related_name='read_messages',
+        blank=True,
+        verbose_name='Прочитано'
+    )
 
     class Meta:
         verbose_name = 'Сообщение чата'
         verbose_name_plural = 'Сообщения чата'
-        # ВАЖНО: сортировка по возрастанию, чтобы история шла от старых к новым
         ordering = ['created_at']
 
     def __str__(self):

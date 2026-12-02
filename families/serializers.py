@@ -1,13 +1,13 @@
 # families/serializers.py
 # Шпаргалка: Сериализаторы для семей, участников, задач, событий и чата.
-# ВАЖНО: FamilySerializer НЕ содержит description — такого поля нет в модели.
+# ВАЖНО: ChatMessageSerializer теперь включает read_by для статусов ✓✓.
 
 from rest_framework import serializers
 from .models import Family, Membership, FamilyInvite, Event, Task, ChatMessage
 
 
 class FamilySerializer(serializers.ModelSerializer):
-    """Шпаргалка: Сериализатор семьи. Без description — его нет в модели."""
+    """Шпаргалка: Сериализатор семьи."""
     class Meta:
         model = Family
         fields = ('id', 'name', 'created_at', 'updated_at')
@@ -15,7 +15,7 @@ class FamilySerializer(serializers.ModelSerializer):
 
 
 class MembershipSerializer(serializers.ModelSerializer):
-    """Шпаргалка: Сериализатор для отображения участника семьи"""
+    """Шпаргалка: Сериализатор для отображения участника семьи."""
     user_email = serializers.EmailField(source='user.email', read_only=True)
     user_display_name = serializers.SerializerMethodField()
 
@@ -29,7 +29,7 @@ class MembershipSerializer(serializers.ModelSerializer):
 
 
 class FamilyInviteSerializer(serializers.ModelSerializer):
-    """Шпаргалка: Сериализатор приглашения в семью"""
+    """Шпаргалка: Сериализатор приглашения в семью."""
     class Meta:
         model = FamilyInvite
         fields = ('id', 'family', 'code', 'created_by', 'expires_at', 'max_uses', 'used_count', 'is_active', 'created_at')
@@ -37,7 +37,7 @@ class FamilyInviteSerializer(serializers.ModelSerializer):
 
 
 class EventSerializer(serializers.ModelSerializer):
-    """Шпаргалка: Сериализатор события. Добавляем имя создателя для удобства."""
+    """Шпаргалка: Сериализатор события."""
     created_by_name = serializers.SerializerMethodField(read_only=True)
 
     class Meta:
@@ -54,7 +54,7 @@ class EventSerializer(serializers.ModelSerializer):
 
 
 class TaskSerializer(serializers.ModelSerializer):
-    """Шпаргалка: Сериализатор задачи"""
+    """Шпаргалка: Сериализатор задачи."""
     created_by_name = serializers.SerializerMethodField(read_only=True)
     assignee_name = serializers.SerializerMethodField(read_only=True)
 
@@ -76,13 +76,20 @@ class TaskSerializer(serializers.ModelSerializer):
 
 
 class ChatMessageSerializer(serializers.ModelSerializer):
-    """Шпаргалка: Сериализатор сообщения чата"""
+    """
+    Шпаргалка: Сериализатор сообщения чата.
+    read_by_user_ids — список ID пользователей, прочитавших сообщение (для ✓✓).
+    """
     sender_name = serializers.SerializerMethodField(read_only=True)
+    read_by_user_ids = serializers.SerializerMethodField(read_only=True)
 
     class Meta:
         model = ChatMessage
-        fields = ('id', 'family', 'sender', 'sender_name', 'content', 'message_type', 'created_at')
+        fields = ('id', 'family', 'sender', 'sender_name', 'content', 'message_type', 'created_at', 'read_by_user_ids')
         read_only_fields = ('id', 'family', 'sender', 'created_at')
 
     def get_sender_name(self, obj):
         return getattr(obj.sender, 'first_name', '') or obj.sender.email.split('@')[0]
+
+    def get_read_by_user_ids(self, obj):
+        return list(obj.read_by.values_list('id', flat=True))

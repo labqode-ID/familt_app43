@@ -1,10 +1,9 @@
 // lib/screens/chat_screen.dart
-// Шпаргалка: Двухколоночный экран чата с историей и поиском.
-// Слева: список участников со статусами. Кнопка смены статуса — рядом с "вы".
-// Справа: переписка в реальном времени + загрузка истории.
-// AppBar: заголовок + поиск + меню (⋮).
-// ВАЖНО: подписку на стримы делаем ДО connect и setStatus.
+// Шпаргалка: Двухколоночный экран чата с историей, поиском, статусами ✓✓ и typing.
+// Слева: список участников со статусами.
+// Справа: переписка + индикатор "печатает..." + статусы сообщений.
 
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
@@ -40,15 +39,19 @@ class _ChatScreenState extends State<ChatScreen> {
   bool _hasMoreHistory = true;
   bool _historyLoaded = false;
 
-  // Шпаргалка: Состояние поиска
   bool _isSearching = false;
   String _searchQuery = '';
+
+  // Шпаргалка: Typing индикатор
+  Map<String, String> _typingUsers = {}; // userId -> userName
+  Timer? _typingTimer;
 
   @override
   void initState() {
     super.initState();
     _initChat();
     _scrollController.addListener(_onScroll);
+    _textController.addListener(_onTextChanged);
   }
 
   void _onScroll() {
@@ -58,6 +61,20 @@ class _ChatScreenState extends State<ChatScreen> {
         _historyLoaded &&
         !_isSearching) {
       _loadMoreHistory();
+    }
+    
+    // Шпаргалка: Отмечаем сообщения как прочитанные при прокрутке
+    _markVisibleMessagesAsRead();
+  }
+
+  void _onTextChanged() {
+    // Шпаргалка: Отправляем typing событие при вводе текста
+    if (_textController.text.isNotEmpty) {
+      _chatService.sendTyping();
+      _typingTimer?.cancel();
+      _typingTimer = Timer(const Duration(seconds: 3), () {
+        // Таймаут — пользователь перестал печатать
+      });
     }
   }
 
@@ -101,6 +118,34 @@ class _ChatScreenState extends State<ChatScreen> {
         }
       });
 
+      // Шпаргалка: Подписка на typing события
+      _chatService.typingStream.listen((data) {
+        if (mounted) {
+          setState(() {
+            final userId = data['user_id'];
+            final userName = data['user_name'];
+            final isTyping = data['is_typing'];
+            
+            if (isTyping && userId != _currentUserId) {
+              _typingUsers[userId] = userName;
+            } else {
+              _typingUsers.remove(userId);
+            }
+          });
+        }
+      });
+
+      // Шпаргалка: Подписка на read события
+      _chatService.readStream.listen((data) {
+        if (mounted) {
+          setState(() {
+            final messageId = data['message_id'];
+            final userId = data['user_id'];
+            _updateMessageReadStatus(messageId, userId);
+          });
+        }
+      });
+
       await _chatService.connect(token, familyId);
       _chatService.setStatus('online');
 
@@ -110,6 +155,40 @@ class _ChatScreenState extends State<ChatScreen> {
     } catch (e) {
       if (mounted) {
         setState(() => _errorMessage = 'Ошибка: $e');
+      }
+    }
+  }
+
+  void _updateMessageReadStatus(String messageId, String userId) {
+    final index = _messages.indexWhere((m) => m.id == messageId);
+    if (index != -1) {
+      final old = _messages[index];
+      if (!old.readByUserIds.contains(userId)) {
+        _messages[index] = ChatMessage(
+          id: old.id,
+          sender: old.sender,
+          senderName: old.senderName,
+          text: old.text,
+          timestamp: old.timestamp,
+          messageType: old.messageType,
+          readByUserIds: [...old.readByUserIds, userId],
+        );
+      }
+    }
+  }
+
+  void _markVisibleMessagesAsRead() {
+    if (_scrollController.position.pixels > 0) return;
+    
+    // Шпаргалка: Если пользователь внизу списка — отмечаем все сообщения как прочитанные
+    final authProvider = Provider.of<AuthProvider>(context, listen: false);
+    final token = authProvider.accessToken;
+    if (token == null) return;
+
+    for (var message in _messages) {
+      if (message.sender != _currentUserId && 
+          !message.readByUserIds.contains(_currentUserId)) {
+        _chatService.sendRead(message.id);
       }
     }
   }
@@ -232,7 +311,6 @@ class _ChatScreenState extends State<ChatScreen> {
         .toList();
   }
 
-  // Шпаргалка: Диалог смены статуса
   void _showStatusDialog() {
     showDialog(
       context: context,
@@ -271,6 +349,7 @@ class _ChatScreenState extends State<ChatScreen> {
     _textController.dispose();
     _scrollController.dispose();
     _searchController.dispose();
+    _typingTimer?.cancel();
     super.dispose();
   }
 
@@ -311,8 +390,6 @@ class _ChatScreenState extends State<ChatScreen> {
     return m.userEmail;
   }
 
-  // Шпаргалка: Виджет списка участников.
-  // Рядом с "вы" — иконка статуса, при нажатии открывается диалог смены.
   Widget _buildMembersList() {
     final onlineMembers = _members.where((m) => m.status == 'online').toList();
     final otherMembers = _members.where((m) => m.status != 'online').toList();
@@ -377,7 +454,6 @@ class _ChatScreenState extends State<ChatScreen> {
       title: Text(name + (isMe ? ' (вы)' : '')),
       subtitle: Text(_statusLabel(m.status),
           style: TextStyle(color: _statusColor(m.status), fontSize: 12)),
-      // Шпаргалка: Только для "вы" — кнопка смены статуса справа
       trailing: isMe
           ? IconButton(
               icon: Icon(
@@ -396,16 +472,12 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
-  // Шпаргалка: AppBar чата.
-  // Слева — заголовок или поле поиска.
-  // Справа — иконка поиска/закрытия + меню (⋮).
   PreferredSizeWidget _buildAppBar() {
     return AppBar(
       title: _isSearching
           ? TextField(
               controller: _searchController,
               autofocus: true,
-              // Шпаргалка: Явно тёмный цвет текста, чтобы было видно на любом фоне
               style: const TextStyle(
                 color: Colors.black87,
                 fontSize: 16,
@@ -426,7 +498,6 @@ class _ChatScreenState extends State<ChatScreen> {
           icon: Icon(_isSearching ? Icons.close : Icons.search),
           onPressed: _toggleSearch,
         ),
-        // Шпаргалка: Меню (⋮) — приглашение, настройки, выход
         PopupMenuButton<String>(
           icon: const Icon(Icons.more_vert),
           onSelected: (value) {
@@ -469,7 +540,6 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
-  // Шпаргалка: Диалог приглашения участника
   void _showInviteDialog() {
     final emailController = TextEditingController();
     bool isSending = false;
@@ -541,7 +611,6 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
-  // Шпаргалка: Выход из аккаунта
   Future<void> _logout() async {
     final authProvider = Provider.of<AuthProvider>(context, listen: false);
     await authProvider.logout();
@@ -597,7 +666,6 @@ class _ChatScreenState extends State<ChatScreen> {
               Expanded(
                 child: Column(
                   children: [
-                    // Индикатор подключения
                     Container(
                       padding: const EdgeInsets.all(8),
                       color: _isConnected
@@ -627,7 +695,6 @@ class _ChatScreenState extends State<ChatScreen> {
                       ),
                     ),
 
-                    // Индикатор загрузки истории
                     if (_isLoadingHistory && !_isSearching)
                       const Padding(
                         padding: EdgeInsets.all(8),
@@ -646,7 +713,6 @@ class _ChatScreenState extends State<ChatScreen> {
                         ),
                       ),
 
-                    // Список сообщений
                     Expanded(
                       child: _isSearching && displayMessages.isEmpty
                           ? Center(
@@ -717,12 +783,30 @@ class _ChatScreenState extends State<ChatScreen> {
                                                         ? Colors.white
                                                         : Colors.black87)),
                                             const SizedBox(height: 4),
-                                            Text(_formatTime(message.timestamp),
-                                                style: TextStyle(
-                                                    fontSize: 10,
-                                                    color: isMe
-                                                        ? Colors.white70
-                                                        : Colors.black54)),
+                                            Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                Text(_formatTime(message.timestamp),
+                                                    style: TextStyle(
+                                                        fontSize: 10,
+                                                        color: isMe
+                                                            ? Colors.white70
+                                                            : Colors.black54)),
+                                                if (isMe) ...[
+                                                  const SizedBox(width: 4),
+                                                  // Шпаргалка: Статусы ✓✓
+                                                  Icon(
+                                                    message.readByUserIds.isNotEmpty
+                                                        ? Icons.done_all
+                                                        : Icons.done,
+                                                    size: 14,
+                                                    color: message.readByUserIds.isNotEmpty
+                                                        ? Colors.blue
+                                                        : Colors.white70,
+                                                  ),
+                                                ],
+                                              ],
+                                            ),
                                           ],
                                         ),
                                       ),
@@ -731,7 +815,27 @@ class _ChatScreenState extends State<ChatScreen> {
                                 ),
                     ),
 
-                    // Поле ввода (скрывается при поиске)
+                    // Шпаргалка: Индикатор "печатает..."
+                    if (_typingUsers.isNotEmpty && !_isSearching)
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+                        color: Colors.grey.shade100,
+                        child: Row(
+                          children: [
+                            const SizedBox(
+                              width: 12,
+                              height: 12,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            ),
+                            const SizedBox(width: 8),
+                            Text(
+                              '${_typingUsers.values.join(", ")} печатает...',
+                              style: TextStyle(fontSize: 12, color: Colors.grey.shade700),
+                            ),
+                          ],
+                        ),
+                      ),
+
                     if (!_isSearching)
                       Container(
                         padding: const EdgeInsets.all(8),

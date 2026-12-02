@@ -1,6 +1,6 @@
 // lib/services/chat_service.dart
-// Шпаргалка: Сервис для работы с WebSocket чатом в реальном времени.
-// Поддерживает: сообщения, смену статусов, уведомления о статусах других.
+// Шпаргалка: Сервис для работы с WebSocket чатом.
+// Поддерживает: сообщения, статусы, typing, read.
 
 import 'dart:async';
 import 'dart:convert';
@@ -16,15 +16,18 @@ class ChatService {
       StreamController<Map<String, dynamic>>.broadcast();
   final StreamController<Map<String, dynamic>> _statusController =
       StreamController<Map<String, dynamic>>.broadcast();
+  final StreamController<Map<String, dynamic>> _typingController =
+      StreamController<Map<String, dynamic>>.broadcast();
+  final StreamController<Map<String, dynamic>> _readController =
+      StreamController<Map<String, dynamic>>.broadcast();
 
-  // Шпаргалка: Публичные стримы — экран подписывается на них
   Stream<Map<String, dynamic>> get messageStream => _messageController.stream;
   Stream<Map<String, dynamic>> get statusStream => _statusController.stream;
+  Stream<Map<String, dynamic>> get typingStream => _typingController.stream;
+  Stream<Map<String, dynamic>> get readStream => _readController.stream;
 
   bool get isConnected => _channel != null;
 
-  // Шпаргалка: Подключение к чату конкретной семьи.
-  // Теперь async — ждём channel.ready перед возвратом.
   Future<void> connect(String token, String familyId) async {
     if (_channel != null) disconnect();
 
@@ -32,7 +35,6 @@ class ChatService {
         Uri.parse('$wsBaseUrl/ws/families/$familyId/chat/?token=$token');
     _channel = WebSocketChannel.connect(uri);
 
-    // Шпаргалка: Ждём реального открытия соединения
     await _channel!.ready;
 
     _channel!.stream.listen(
@@ -41,11 +43,13 @@ class ChatService {
           final decoded = jsonDecode(data) as Map<String, dynamic>;
           final type = decoded['type'];
 
-          // Шпаргалка: Разделяем сообщения и обновления статусов
           if (type == 'status_update') {
             _statusController.add(decoded);
+          } else if (type == 'typing_update') {
+            _typingController.add(decoded);
+          } else if (type == 'read_update') {
+            _readController.add(decoded);
           } else {
-            // Все остальные события (chat_message и т.д.) — в messages
             _messageController.add(decoded);
           }
         } catch (e) {
@@ -61,19 +65,30 @@ class ChatService {
     );
   }
 
-  // Шпаргалка: Отправка текстового сообщения.
-  // Django consumer ждёт ключ 'content'
   void sendMessage(String text) {
     if (_channel != null) {
       _channel!.sink.add(jsonEncode({'content': text, 'type': 'text'}));
     }
   }
 
-  // Шпаргалка: Смена своего статуса (online/offline/dnd)
   void setStatus(String newStatus) {
     if (_channel != null && ['online', 'offline', 'dnd'].contains(newStatus)) {
       _channel!.sink
           .add(jsonEncode({'type': 'status_change', 'status': newStatus}));
+    }
+  }
+
+  // Шпаргалка: Отправка события typing
+  void sendTyping() {
+    if (_channel != null) {
+      _channel!.sink.add(jsonEncode({'type': 'typing'}));
+    }
+  }
+
+  // Шпаргалка: Отправка события read
+  void sendRead(String messageId) {
+    if (_channel != null) {
+      _channel!.sink.add(jsonEncode({'type': 'read', 'message_id': messageId}));
     }
   }
 
@@ -88,5 +103,7 @@ class ChatService {
     disconnect();
     _messageController.close();
     _statusController.close();
+    _typingController.close();
+    _readController.close();
   }
 }
