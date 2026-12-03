@@ -1,6 +1,8 @@
 # families/views.py
 # Шпаргалка: Все REST API view для приложения families.
 # Включает: семьи, участники, инвайты, задачи, события, история чата с поиском.
+# ИСПРАВЛЕНО: ChatHistoryView — select_related('sender').prefetch_related('read_by')
+#             для устранения N+1 при отдаче истории чата.
 
 from rest_framework import generics, status, permissions, serializers
 from rest_framework.response import Response
@@ -336,9 +338,11 @@ class ChatHistoryView(generics.ListAPIView):
         if not user_membership:
             return ChatMessage.objects.none()
         
+        # ФИКС: select_related/prefetch_related убирают N+1 запросы
+        # при сериализации sender и read_by для каждого сообщения.
         queryset = ChatMessage.objects.filter(
             family=user_membership.family
-        )
+        ).select_related('sender').prefetch_related('read_by')
         
         # Шпаргалка: Поиск по содержимому сообщений
         search_query = self.request.query_params.get('q', '').strip()

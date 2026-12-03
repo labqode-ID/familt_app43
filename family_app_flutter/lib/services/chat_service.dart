@@ -1,9 +1,15 @@
 // lib/services/chat_service.dart
 // Шпаргалка: Сервис для работы с WebSocket чатом.
 // Поддерживает: сообщения, статусы, typing (start/stop), read.
+// ИСПРАВЛЕНО:
+// 1. Обработка read_update_bulk — разворачивается в N одиночных read_update
+// 2. disconnect() безопасно вызывается до connect()
+// 3. dispose() не падает при повторном вызове
+// 4. debugPrint вместо print
 
 import 'dart:async';
 import 'dart:convert';
+import 'package:flutter/foundation.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 import 'package:web_socket_channel/status.dart' as status;
 
@@ -49,15 +55,27 @@ class ChatService {
             _typingController.add(decoded);
           } else if (type == 'read_update') {
             _readController.add(decoded);
+          } else if (type == 'read_update_bulk') {
+            // ФИКС: батч-событие разворачиваем в N одиночных read_update,
+            // чтобы ChatScreen не пришлось знать про bulk.
+            final userId = decoded['user_id']?.toString();
+            final ids = (decoded['message_ids'] as List?) ?? const [];
+            for (final id in ids) {
+              _readController.add({
+                'type': 'read_update',
+                'message_id': id.toString(),
+                'user_id': userId,
+              });
+            }
           } else {
             _messageController.add(decoded);
           }
         } catch (e) {
-          print('Ошибка парсинга WebSocket: $e');
+          debugPrint('Ошибка парсинга WebSocket: $e');
         }
       },
       onError: (error) {
-        print('WebSocket ошибка: $error');
+        debugPrint('WebSocket ошибка: $error');
       },
       onDone: () {
         _channel = null;
@@ -101,16 +119,20 @@ class ChatService {
 
   void disconnect() {
     if (_channel != null) {
-      _channel!.sink.close(status.normalClosure);
+      try {
+        _channel!.sink.close(status.normalClosure);
+      } catch (_) {
+        // уже закрыт — игнорируем
+      }
       _channel = null;
     }
   }
 
   void dispose() {
     disconnect();
-    _messageController.close();
-    _statusController.close();
-    _typingController.close();
-    _readController.close();
+    if (!_messageController.isClosed) _messageController.close();
+    if (!_statusController.isClosed) _statusController.close();
+    if (!_typingController.isClosed) _typingController.close();
+    if (!_readController.isClosed) _readController.close();
   }
 }

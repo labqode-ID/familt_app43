@@ -1,6 +1,8 @@
 # families/serializers.py
 # Шпаргалка: Сериализаторы для семей, участников, задач, событий и чата.
 # ВАЖНО: ChatMessageSerializer теперь включает read_by для статусов ✓✓.
+# ИСПРАВЛЕНО: get_read_by_user_ids приводит UUID к str — иначе JSON ломается
+#             и формат не совпадает с тем, что шлёт WebSocket (consumers.py).
 
 from rest_framework import serializers
 from .models import Family, Membership, FamilyInvite, Event, Task, ChatMessage
@@ -92,4 +94,6 @@ class ChatMessageSerializer(serializers.ModelSerializer):
         return getattr(obj.sender, 'first_name', '') or obj.sender.email.split('@')[0]
 
     def get_read_by_user_ids(self, obj):
-        return list(obj.read_by.values_list('id', flat=True))
+        # ФИКС: str(uid) — иначе UUID-объекты ломают JSON и не совпадают
+        # с форматом из WebSocket (consumers.py тоже шлёт str).
+        return [str(uid) for uid in obj.read_by.values_list('id', flat=True)]

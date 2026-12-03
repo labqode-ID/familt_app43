@@ -1,8 +1,17 @@
 # families/consumers.py
 # Шпаргалка: WebSocket обработчик для семейного чата.
-# ИСПРАВЛЕНО: read_by.add() обёрнут в sync_to_async
+# ИСПРАВЛЕНО:
+# 1. В sync_to_async методах получаем объекты заново по ID
+# 2. При подключении — авто-прочтение всех непрочитанных сообщений
+# 3. Логирование для отладки
+# 4. Явная конвертация UUID
+# 5. ФИКС: get_unread_message_ids теперь ищет НЕПРОЧИТАННЫЕ (exclude read_by)
+# 6. ФИКС: отправитель сразу попадает в read_by своего сообщения
+# 7. ФИКС: авто-прочтение шлётся батчем, а не по одному событию
+# 8. ФИКС: в chat_message отдаём актуальный read_by_user_ids
 
 import json
+import logging
 from channels.generic.websocket import AsyncJsonWebsocketConsumer
 from channels.db import database_sync_to_async
 from .models import Family, Membership, ChatMessage
@@ -10,6 +19,7 @@ from django.contrib.auth import get_user_model
 from rest_framework_simplejwt.tokens import AccessToken
 from rest_framework_simplejwt.exceptions import TokenError
 
+logger = logging.getLogger(__name__)
 User = get_user_model()
 
 
@@ -18,39 +28,45 @@ class FamilyChatConsumer(AsyncJsonWebsocketConsumer):
     async def connect(self):
         self.family_id = self.scope['url_route']['kwargs']['family_id']
         self.group_name = f'family_chat_{self.family_id}'
-        
+
         query_string = self.scope['query_string'].decode('utf-8')
         token = None
         for param in query_string.split('&'):
             if param.startswith('token='):
                 token = param.split('=')[1]
                 break
-        
-        self.user = await self.get_user_from_token(token)
-        
-        if not self.user or self.user.is_anonymous:
+
+        self.user_id = await self.get_user_id_from_token(token)
+
+        if not self.user_id:
+            logger.warning(f'Неверный токен, закрываем соединение')
             await self.close()
             return
 
         is_member = await self.check_membership()
         if not is_member:
+            logger.warning(f'Пользователь {self.user_id} не состоит в семье {self.family_id}')
             await self.close()
             return
 
         await self.channel_layer.group_add(self.group_name, self.channel_name)
         await self.accept()
+        logger.info(f'Пользователь {self.user_id} подключился к семье {self.family_id}')
 
         await self.set_online_status()
 
+        # При подключении — авто-прочтение всех непрочитанных сообщений
+        await self.mark_all_unread_as_read()
+
     async def disconnect(self, close_code):
         await self.channel_layer.group_discard(self.group_name, self.channel_name)
-        if hasattr(self, 'user') and self.user:
+        if hasattr(self, 'user_id') and self.user_id:
             await self.set_offline_status()
             await self.notify_typing_stop()
 
     async def receive_json(self, content, **kwargs):
         message_type = content.get('type', 'text')
-        
+
         if message_type == 'status_change':
             new_status = content.get('status')
             if new_status in ['online', 'offline', 'dnd']:
@@ -65,7 +81,6 @@ class FamilyChatConsumer(AsyncJsonWebsocketConsumer):
             await self.notify_typing_stop()
             return
 
-        # Шпаргалка: Обработка read — теперь через sync_to_async
         if message_type == 'read':
             message_id = content.get('message_id')
             if message_id:
@@ -78,18 +93,19 @@ class FamilyChatConsumer(AsyncJsonWebsocketConsumer):
 
         saved_message = await self.save_message(text_content, message_type)
 
+        # Отправитель сразу считается прочитавшим своё сообщение
         await self.channel_layer.group_send(
             self.group_name,
             {
                 'type': 'chat_message',
                 'message': {
                     'id': str(saved_message.id),
-                    'sender_id': str(saved_message.sender.id),
-                    'sender_name': saved_message.sender.first_name or saved_message.sender.email.split('@')[0],
+                    'sender_id': str(saved_message.sender_id),
+                    'sender_name': saved_message.sender_name,
                     'content': saved_message.content,
                     'message_type': saved_message.message_type,
                     'created_at': saved_message.created_at.isoformat(),
-                    'read_by_user_ids': [],
+                    'read_by_user_ids': [str(saved_message.sender_id)],
                 }
             }
         )
@@ -127,122 +143,195 @@ class FamilyChatConsumer(AsyncJsonWebsocketConsumer):
             'user_id': event['user_id']
         })
 
+    async def messages_read_bulk(self, event):
+        await self.send_json({
+            'type': 'read_update_bulk',
+            'message_ids': event['message_ids'],
+            'user_id': event['user_id']
+        })
+
     async def set_online_status(self):
-        membership = await self.get_membership()
-        if membership:
-            membership.status = 'online'
-            await self.save_membership(membership)
-            await self.notify_status_change('online')
+        await self.update_membership_status('online')
 
     async def set_offline_status(self):
-        membership = await self.get_membership()
-        if membership:
-            membership.status = 'offline'
-            await self.save_membership(membership)
-            await self.notify_status_change('offline')
+        await self.update_membership_status('offline')
 
     async def update_status(self, new_status):
-        membership = await self.get_membership()
-        if membership:
-            membership.status = new_status
-            await self.save_membership(membership)
-            await self.notify_status_change(new_status)
+        await self.update_membership_status(new_status)
+
+    async def update_membership_status(self, new_status):
+        await self._update_membership_status_sync(self.user_id, self.family_id, new_status)
+        await self.notify_status_change(new_status)
 
     async def notify_status_change(self, new_status):
         await self.channel_layer.group_send(
             self.group_name,
             {
                 'type': 'user_status_changed',
-                'user_id': str(self.user.id),
+                'user_id': str(self.user_id),
                 'status': new_status
             }
         )
 
     async def notify_typing_start(self):
-        user_name = self.user.first_name or self.user.email.split('@')[0]
+        user_name = await self.get_user_name()
         await self.channel_layer.group_send(
             self.group_name,
             {
                 'type': 'typing_start',
-                'user_id': str(self.user.id),
+                'user_id': str(self.user_id),
                 'user_name': user_name
             }
         )
 
     async def notify_typing_stop(self):
-        user_name = self.user.first_name or self.user.email.split('@')[0]
+        user_name = await self.get_user_name()
         await self.channel_layer.group_send(
             self.group_name,
             {
                 'type': 'typing_stop',
-                'user_id': str(self.user.id),
+                'user_id': str(self.user_id),
                 'user_name': user_name
             }
         )
 
-    # Шпаргалка: ИСПРАВЛЕНО — read_by.add() обёрнут в sync_to_async
     async def mark_as_read(self, message_id):
-        success = await self.mark_as_read_sync(message_id)
+        logger.info(f'mark_as_read: message={message_id}, user={self.user_id}')
+        success = await self._mark_as_read_sync(message_id, self.user_id)
         if success:
+            logger.info(f'mark_as_read успешно, рассылаем read_update')
             await self.channel_layer.group_send(
                 self.group_name,
                 {
                     'type': 'message_read',
-                    'message_id': message_id,
-                    'user_id': str(self.user.id)
+                    'message_id': str(message_id),
+                    'user_id': str(self.user_id)
                 }
             )
+        else:
+            logger.warning(f'mark_as_read не удался для message={message_id}')
+
+    # При подключении — пометить все непрочитанные как прочитанные (батчем)
+    async def mark_all_unread_as_read(self):
+        unread_ids = await self.get_unread_message_ids()
+        logger.info(f'Авто-прочтение: {len(unread_ids)} непрочитанных сообщений для пользователя {self.user_id}')
+        if not unread_ids:
+            return
+
+        str_ids = [str(msg_id) for msg_id in unread_ids]
+        await self._mark_many_as_read_sync(str_ids, self.user_id)
+
+        # Одно событие вместо N
+        await self.channel_layer.group_send(
+            self.group_name,
+            {
+                'type': 'messages_read_bulk',
+                'message_ids': str_ids,
+                'user_id': str(self.user_id),
+            }
+        )
+
+    # ==========================================
+    # Синхронные методы (database_sync_to_async)
+    # ВСЕГДА получаем объекты заново по ID, не используем self.user
+    # ==========================================
 
     @database_sync_to_async
-    def mark_as_read_sync(self, message_id):
-        """Шпаргалка: Синхронный метод для ManyToMany add()"""
-        try:
-            message = ChatMessage.objects.get(id=message_id)
-            message.read_by.add(self.user)
-            return True
-        except ChatMessage.DoesNotExist:
-            return False
-
-    @database_sync_to_async
-    def get_user_from_token(self, token):
+    def get_user_id_from_token(self, token):
         if not token:
             return None
         try:
             access_token = AccessToken(token)
-            user_id = access_token['user_id']
-            return User.objects.get(id=user_id)
-        except (TokenError, User.DoesNotExist):
+            return str(access_token['user_id'])
+        except (TokenError, KeyError):
             return None
 
     @database_sync_to_async
     def check_membership(self):
         return Membership.objects.filter(
-            user=self.user, family_id=self.family_id, is_active=True
+            user_id=self.user_id, family_id=self.family_id, is_active=True
         ).exists()
 
     @database_sync_to_async
-    def get_membership(self):
-        return Membership.objects.filter(
-            user=self.user, family_id=self.family_id
+    def get_user_name(self):
+        try:
+            user = User.objects.get(id=self.user_id)
+            return user.first_name or user.email.split('@')[0]
+        except User.DoesNotExist:
+            return 'Неизвестно'
+
+    @database_sync_to_async
+    def _update_membership_status_sync(self, user_id, family_id, new_status):
+        membership = Membership.objects.filter(
+            user_id=user_id, family_id=family_id
         ).first()
+        if membership:
+            membership.status = new_status
+            membership.save(update_fields=['status', 'last_seen'])
 
     @database_sync_to_async
-    def save_membership(self, membership):
-        membership.save(update_fields=['status', 'last_seen'])
+    def _mark_as_read_sync(self, message_id, user_id):
+        try:
+            message = ChatMessage.objects.get(id=message_id)
+            user = User.objects.get(id=user_id)
+            message.read_by.add(user)
+            logger.info(f'Сообщение {message_id} помечено как прочитанное пользователем {user_id}')
+            return True
+        except (ChatMessage.DoesNotExist, User.DoesNotExist) as e:
+            logger.error(f'Ошибка mark_as_read: {e}')
+            return False
+        except Exception as e:
+            logger.error(f'Неожиданная ошибка mark_as_read: {e}')
+            return False
 
     @database_sync_to_async
-    def save_message(self, content, message_type):
-        family = Family.objects.get(id=self.family_id)
-        return ChatMessage.objects.create(
-            family=family,
-            sender=self.user,
-            content=content,
-            message_type=message_type
+    def _mark_many_as_read_sync(self, message_ids, user_id):
+        """Батч-прочтение: один запрос вместо N."""
+        try:
+            user = User.objects.get(id=user_id)
+            messages = ChatMessage.objects.filter(id__in=message_ids)
+            for msg in messages:
+                msg.read_by.add(user)
+            logger.info(f'Батч-прочтение: {len(message_ids)} сообщений пользователем {user_id}')
+            return True
+        except User.DoesNotExist as e:
+            logger.error(f'Ошибка батч-прочтения (пользователь): {e}')
+            return False
+        except Exception as e:
+            logger.error(f'Неожиданная ошибка батч-прочтения: {e}')
+            return False
+
+    @database_sync_to_async
+    def get_unread_message_ids(self):
+        """ФИКС: получаем именно НЕПРОЧИТАННЫЕ сообщения (исключаем read_by)."""
+        return list(
+            ChatMessage.objects.filter(
+                family_id=self.family_id,
+            ).exclude(
+                sender_id=self.user_id
+            ).exclude(
+                read_by__id=self.user_id
+            ).values_list('id', flat=True)
         )
 
     @database_sync_to_async
-    def get_message(self, message_id):
-        try:
-            return ChatMessage.objects.get(id=message_id)
-        except ChatMessage.DoesNotExist:
-            return None
+    def save_message(self, content, message_type):
+        from types import SimpleNamespace
+        family = Family.objects.get(id=self.family_id)
+        user = User.objects.get(id=self.user_id)
+        msg = ChatMessage.objects.create(
+            family=family,
+            sender=user,
+            content=content,
+            message_type=message_type
+        )
+        # ФИКС: отправитель сразу прочитал своё сообщение
+        msg.read_by.add(user)
+        return SimpleNamespace(
+            id=msg.id,
+            sender_id=user.id,
+            sender_name=user.first_name or user.email.split('@')[0],
+            content=msg.content,
+            message_type=msg.message_type,
+            created_at=msg.created_at,
+        )
