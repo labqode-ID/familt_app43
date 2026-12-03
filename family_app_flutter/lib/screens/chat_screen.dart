@@ -1,7 +1,6 @@
 // lib/screens/chat_screen.dart
-// Шпаргалка: Двухколоночный экран чата с историей, поиском, статусами ✓✓ и typing.
-// Слева: список участников со статусами.
-// Справа: переписка + индикатор "печатает..." + статусы сообщений.
+// Шпаргалка: Двухколоночный экран чата.
+// Блок 2 финал: исправлены галочки ✓✓ (read_update) и typing.
 
 import 'dart:async';
 import 'dart:convert';
@@ -42,9 +41,10 @@ class _ChatScreenState extends State<ChatScreen> {
   bool _isSearching = false;
   String _searchQuery = '';
 
-  // Шпаргалка: Typing индикатор
-  Map<String, String> _typingUsers = {}; // userId -> userName
+  Map<String, String> _typingUsers = {};
   Timer? _typingTimer;
+
+  final Set<String> _readMessageIds = {};
 
   @override
   void initState() {
@@ -62,19 +62,19 @@ class _ChatScreenState extends State<ChatScreen> {
         !_isSearching) {
       _loadMoreHistory();
     }
-    
-    // Шпаргалка: Отмечаем сообщения как прочитанные при прокрутке
-    _markVisibleMessagesAsRead();
+    _markVisibleAsRead();
   }
 
   void _onTextChanged() {
-    // Шпаргалка: Отправляем typing событие при вводе текста
     if (_textController.text.isNotEmpty) {
-      _chatService.sendTyping();
+      _chatService.sendTypingStart();
       _typingTimer?.cancel();
       _typingTimer = Timer(const Duration(seconds: 3), () {
-        // Таймаут — пользователь перестал печатать
+        _chatService.sendTypingStop();
       });
+    } else {
+      _typingTimer?.cancel();
+      _chatService.sendTypingStop();
     }
   }
 
@@ -101,8 +101,13 @@ class _ChatScreenState extends State<ChatScreen> {
       _chatService.messageStream.listen((data) {
         if (mounted) {
           setState(() {
-            _messages.add(ChatMessage.fromJson(data));
+            final msg = ChatMessage.fromJson(data);
+            _messages.add(msg);
             _isConnected = true;
+            if (msg.sender != _currentUserId && !_readMessageIds.contains(msg.id)) {
+              _readMessageIds.add(msg.id);
+              _chatService.sendRead(msg.id);
+            }
             Future.delayed(const Duration(milliseconds: 100), () {
               _scrollToBottom();
             });
@@ -118,15 +123,14 @@ class _ChatScreenState extends State<ChatScreen> {
         }
       });
 
-      // Шпаргалка: Подписка на typing события
       _chatService.typingStream.listen((data) {
         if (mounted) {
           setState(() {
-            final userId = data['user_id'];
+            final userId = data['user_id'].toString();
             final userName = data['user_name'];
             final isTyping = data['is_typing'];
-            
-            if (isTyping && userId != _currentUserId) {
+            if (userId == _currentUserId) return;
+            if (isTyping) {
               _typingUsers[userId] = userName;
             } else {
               _typingUsers.remove(userId);
@@ -135,12 +139,14 @@ class _ChatScreenState extends State<ChatScreen> {
         }
       });
 
-      // Шпаргалка: Подписка на read события
+      // Шпаргалка: read_update — критическое исправление
+      // message_id приводим к String, ищем через .toString()
       _chatService.readStream.listen((data) {
         if (mounted) {
+          final messageId = data['message_id'].toString();
+          final userId = data['user_id'].toString();
+          print('📩 read_update: message=$messageId, user=$userId');
           setState(() {
-            final messageId = data['message_id'];
-            final userId = data['user_id'];
             _updateMessageReadStatus(messageId, userId);
           });
         }
@@ -161,33 +167,33 @@ class _ChatScreenState extends State<ChatScreen> {
 
   void _updateMessageReadStatus(String messageId, String userId) {
     final index = _messages.indexWhere((m) => m.id == messageId);
-    if (index != -1) {
-      final old = _messages[index];
-      if (!old.readByUserIds.contains(userId)) {
-        _messages[index] = ChatMessage(
-          id: old.id,
-          sender: old.sender,
-          senderName: old.senderName,
-          text: old.text,
-          timestamp: old.timestamp,
-          messageType: old.messageType,
-          readByUserIds: [...old.readByUserIds, userId],
-        );
-      }
+    if (index == -1) {
+      print('⚠️ Сообщение $messageId не найдено в списке');
+      return;
     }
+    final old = _messages[index];
+    if (old.readByUserIds.contains(userId)) return;
+
+    // Шпаргалка: Создаём новый объект и заменяем в списке —
+    // это гарантирует, что ListView.builder увидит изменение
+    final updated = ChatMessage(
+      id: old.id,
+      sender: old.sender,
+      senderName: old.senderName,
+      text: old.text,
+      timestamp: old.timestamp,
+      messageType: old.messageType,
+      readByUserIds: [...old.readByUserIds, userId],
+    );
+    _messages[index] = updated;
+    print('✅ Галочка обновлена для $messageId: ${updated.readByUserIds}');
   }
 
-  void _markVisibleMessagesAsRead() {
-    if (_scrollController.position.pixels > 0) return;
-    
-    // Шпаргалка: Если пользователь внизу списка — отмечаем все сообщения как прочитанные
-    final authProvider = Provider.of<AuthProvider>(context, listen: false);
-    final token = authProvider.accessToken;
-    if (token == null) return;
-
+  void _markVisibleAsRead() {
     for (var message in _messages) {
-      if (message.sender != _currentUserId && 
-          !message.readByUserIds.contains(_currentUserId)) {
+      if (message.sender != _currentUserId &&
+          !_readMessageIds.contains(message.id)) {
+        _readMessageIds.add(message.id);
         _chatService.sendRead(message.id);
       }
     }
@@ -226,6 +232,14 @@ class _ChatScreenState extends State<ChatScreen> {
           _isLoadingHistory = false;
           _historyLoaded = true;
         });
+
+        // Шпаргалка: Отправляем read для всех непрочитанных чужих сообщений
+        for (var m in result.messages) {
+          if (m.sender != _currentUserId && !_readMessageIds.contains(m.id)) {
+            _readMessageIds.add(m.id);
+            _chatService.sendRead(m.id);
+          }
+        }
 
         Future.delayed(const Duration(milliseconds: 200), () {
           _scrollToBottom();
@@ -283,6 +297,7 @@ class _ChatScreenState extends State<ChatScreen> {
     if (text.isEmpty) return;
     _chatService.sendMessage(text);
     _textController.clear();
+    _chatService.sendTypingStop();
   }
 
   void _toggleSearch() {
@@ -359,6 +374,25 @@ class _ChatScreenState extends State<ChatScreen> {
       return '${date.hour.toString().padLeft(2, '0')}:${date.minute.toString().padLeft(2, '0')}';
     } catch (e) {
       return '';
+    }
+  }
+
+  String _formatDateHeader(DateTime date) {
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final yesterday = today.subtract(const Duration(days: 1));
+    final messageDate = DateTime(date.year, date.month, date.day);
+
+    if (messageDate == today) {
+      return 'Сегодня';
+    } else if (messageDate == yesterday) {
+      return 'Вчера';
+    } else {
+      const months = [
+        'января', 'февраля', 'марта', 'апреля', 'мая', 'июня',
+        'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'
+      ];
+      return '${date.day} ${months[date.month - 1]} ${date.year}';
     }
   }
 
@@ -478,10 +512,7 @@ class _ChatScreenState extends State<ChatScreen> {
           ? TextField(
               controller: _searchController,
               autofocus: true,
-              style: const TextStyle(
-                color: Colors.black87,
-                fontSize: 16,
-              ),
+              style: const TextStyle(color: Colors.black87, fontSize: 16),
               cursorColor: Colors.black87,
               decoration: const InputDecoration(
                 hintText: 'Поиск по сообщениям...',
@@ -509,31 +540,10 @@ class _ChatScreenState extends State<ChatScreen> {
             } else if (value == 'logout') _logout();
           },
           itemBuilder: (context) => [
-            const PopupMenuItem(
-              value: 'invite',
-              child: Row(children: [
-                Icon(Icons.person_add, size: 20),
-                SizedBox(width: 12),
-                Text('Пригласить участника'),
-              ]),
-            ),
-            const PopupMenuItem(
-              value: 'settings',
-              child: Row(children: [
-                Icon(Icons.settings, size: 20),
-                SizedBox(width: 12),
-                Text('Настройки семьи'),
-              ]),
-            ),
+            const PopupMenuItem(value: 'invite', child: Row(children: [Icon(Icons.person_add, size: 20), SizedBox(width: 12), Text('Пригласить участника')])),
+            const PopupMenuItem(value: 'settings', child: Row(children: [Icon(Icons.settings, size: 20), SizedBox(width: 12), Text('Настройки семьи')])),
             const PopupMenuDivider(),
-            const PopupMenuItem(
-              value: 'logout',
-              child: Row(children: [
-                Icon(Icons.logout, size: 20, color: Colors.red),
-                SizedBox(width: 12),
-                Text('Выйти', style: TextStyle(color: Colors.red)),
-              ]),
-            ),
+            const PopupMenuItem(value: 'logout', child: Row(children: [Icon(Icons.logout, size: 20, color: Colors.red), SizedBox(width: 12), Text('Выйти', style: TextStyle(color: Colors.red))])),
           ],
         ),
       ],
@@ -619,6 +629,29 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
+  Widget _buildDateSeparator(DateTime date) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 16),
+      child: Row(
+        children: [
+          Expanded(child: Divider(color: Colors.grey.shade300, thickness: 1)),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            child: Text(
+              _formatDateHeader(date),
+              style: TextStyle(
+                fontSize: 12,
+                color: Colors.grey.shade600,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ),
+          Expanded(child: Divider(color: Colors.grey.shade300, thickness: 1)),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     if (_errorMessage != null) {
@@ -628,8 +661,7 @@ class _ChatScreenState extends State<ChatScreen> {
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              Icon(Icons.error_outline,
-                  size: 64, color: Theme.of(context).colorScheme.error),
+              Icon(Icons.error_outline, size: 64, color: Theme.of(context).colorScheme.error),
               const SizedBox(height: 16),
               Text(_errorMessage!, textAlign: TextAlign.center),
               const SizedBox(height: 16),
@@ -668,29 +700,17 @@ class _ChatScreenState extends State<ChatScreen> {
                   children: [
                     Container(
                       padding: const EdgeInsets.all(8),
-                      color: _isConnected
-                          ? Colors.green.shade100
-                          : Colors.orange.shade100,
+                      color: _isConnected ? Colors.green.shade100 : Colors.orange.shade100,
                       child: Row(
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [
-                          Icon(
-                            _isConnected
-                                ? Icons.check_circle
-                                : Icons.hourglass_empty,
-                            size: 16,
-                            color: _isConnected ? Colors.green : Colors.orange,
-                          ),
+                          Icon(_isConnected ? Icons.check_circle : Icons.hourglass_empty,
+                              size: 16, color: _isConnected ? Colors.green : Colors.orange),
                           const SizedBox(width: 8),
-                          Text(
-                            _isConnected ? 'Подключено' : 'Подключение...',
-                            style: TextStyle(
-                              color: _isConnected
-                                  ? Colors.green.shade900
-                                  : Colors.orange.shade900,
-                              fontSize: 12,
-                            ),
-                          ),
+                          Text(_isConnected ? 'Подключено' : 'Подключение...',
+                              style: TextStyle(
+                                  color: _isConnected ? Colors.green.shade900 : Colors.orange.shade900,
+                                  fontSize: 12)),
                         ],
                       ),
                     ),
@@ -701,14 +721,9 @@ class _ChatScreenState extends State<ChatScreen> {
                         child: Row(
                           mainAxisAlignment: MainAxisAlignment.center,
                           children: [
-                            SizedBox(
-                              width: 16,
-                              height: 16,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            ),
+                            SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)),
                             SizedBox(width: 8),
-                            Text('Загрузка старых сообщений...',
-                                style: TextStyle(fontSize: 12, color: Colors.grey)),
+                            Text('Загрузка старых сообщений...', style: TextStyle(fontSize: 12, color: Colors.grey)),
                           ],
                         ),
                       ),
@@ -719,12 +734,7 @@ class _ChatScreenState extends State<ChatScreen> {
                               child: Column(
                                 mainAxisAlignment: MainAxisAlignment.center,
                                 children: [
-                                  Icon(Icons.search_off,
-                                      size: 64,
-                                      color: Theme.of(context)
-                                          .colorScheme
-                                          .primary
-                                          .withOpacity(0.5)),
+                                  Icon(Icons.search_off, size: 64, color: Theme.of(context).colorScheme.primary.withOpacity(0.5)),
                                   const SizedBox(height: 16),
                                   Text('Ничего не найдено по запросу "$_searchQuery"'),
                                 ],
@@ -735,12 +745,7 @@ class _ChatScreenState extends State<ChatScreen> {
                                   child: Column(
                                     mainAxisAlignment: MainAxisAlignment.center,
                                     children: [
-                                      Icon(Icons.chat_bubble_outline,
-                                          size: 64,
-                                          color: Theme.of(context)
-                                              .colorScheme
-                                              .primary
-                                              .withOpacity(0.5)),
+                                      Icon(Icons.chat_bubble_outline, size: 64, color: Theme.of(context).colorScheme.primary.withOpacity(0.5)),
                                       const SizedBox(height: 16),
                                       const Text('Напишите первое сообщение!'),
                                     ],
@@ -748,90 +753,87 @@ class _ChatScreenState extends State<ChatScreen> {
                                 )
                               : ListView.builder(
                                   controller: _scrollController,
-                                  padding: const EdgeInsets.all(16),
+                                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                                  // Шпаргалка: key на основе id + readByUserIds.length
+                                  // чтобы ListView перерисовывал при изменении read
                                   itemCount: displayMessages.length,
                                   itemBuilder: (context, index) {
                                     final message = displayMessages[index];
                                     final isMe = message.sender == _currentUserId;
 
-                                    return Align(
-                                      alignment: isMe
-                                          ? Alignment.centerRight
-                                          : Alignment.centerLeft,
-                                      child: Container(
-                                        margin: const EdgeInsets.only(bottom: 8),
-                                        padding: const EdgeInsets.symmetric(
-                                            horizontal: 12, vertical: 8),
-                                        decoration: BoxDecoration(
-                                          color: isMe
-                                              ? Theme.of(context).colorScheme.primary
-                                              : Colors.grey.shade300,
-                                          borderRadius: BorderRadius.circular(16),
-                                        ),
-                                        child: Column(
-                                          crossAxisAlignment:
-                                              CrossAxisAlignment.start,
-                                          children: [
-                                            if (!isMe)
-                                              Text(message.senderName,
-                                                  style: const TextStyle(
-                                                      fontSize: 12,
-                                                      fontWeight: FontWeight.bold)),
-                                            Text(message.text,
-                                                style: TextStyle(
-                                                    color: isMe
-                                                        ? Colors.white
-                                                        : Colors.black87)),
-                                            const SizedBox(height: 4),
-                                            Row(
-                                              mainAxisSize: MainAxisSize.min,
+                                    Widget? dateSeparator;
+                                    if (index == 0) {
+                                      dateSeparator = _buildDateSeparator(DateTime.parse(message.timestamp));
+                                    } else {
+                                      final prevDate = DateTime.parse(displayMessages[index - 1].timestamp);
+                                      final currDate = DateTime.parse(message.timestamp);
+                                      if (prevDate.year != currDate.year ||
+                                          prevDate.month != currDate.month ||
+                                          prevDate.day != currDate.day) {
+                                        dateSeparator = _buildDateSeparator(currDate);
+                                      }
+                                    }
+
+                                    return Column(
+                                      key: ValueKey('${message.id}_${message.readByUserIds.length}'),
+                                      children: [
+                                        if (dateSeparator != null) dateSeparator,
+                                        Align(
+                                          alignment: isMe ? Alignment.centerRight : Alignment.centerLeft,
+                                          child: Container(
+                                            margin: const EdgeInsets.only(bottom: 4),
+                                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                                            decoration: BoxDecoration(
+                                              color: Colors.white,
+                                              border: Border.all(
+                                                color: isMe ? Theme.of(context).colorScheme.primary : Colors.grey.shade300,
+                                                width: 1,
+                                              ),
+                                              borderRadius: BorderRadius.circular(12),
+                                            ),
+                                            child: Column(
+                                              crossAxisAlignment: CrossAxisAlignment.start,
                                               children: [
-                                                Text(_formatTime(message.timestamp),
-                                                    style: TextStyle(
-                                                        fontSize: 10,
-                                                        color: isMe
-                                                            ? Colors.white70
-                                                            : Colors.black54)),
-                                                if (isMe) ...[
-                                                  const SizedBox(width: 4),
-                                                  // Шпаргалка: Статусы ✓✓
-                                                  Icon(
-                                                    message.readByUserIds.isNotEmpty
-                                                        ? Icons.done_all
-                                                        : Icons.done,
-                                                    size: 14,
-                                                    color: message.readByUserIds.isNotEmpty
-                                                        ? Colors.blue
-                                                        : Colors.white70,
-                                                  ),
-                                                ],
+                                                if (!isMe)
+                                                  Text(message.senderName,
+                                                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.black87)),
+                                                Text(message.text, style: const TextStyle(color: Colors.black87)),
+                                                const SizedBox(height: 4),
+                                                Row(
+                                                  mainAxisSize: MainAxisSize.min,
+                                                  children: [
+                                                    Text(_formatTime(message.timestamp),
+                                                        style: TextStyle(fontSize: 10, color: Colors.grey.shade600)),
+                                                    if (isMe) ...[
+                                                      const SizedBox(width: 4),
+                                                      Icon(
+                                                        message.readByUserIds.isNotEmpty ? Icons.done_all : Icons.done,
+                                                        size: 14,
+                                                        color: message.readByUserIds.isNotEmpty ? Colors.blue : Colors.grey,
+                                                      ),
+                                                    ],
+                                                  ],
+                                                ),
                                               ],
                                             ),
-                                          ],
+                                          ),
                                         ),
-                                      ),
+                                      ],
                                     );
                                   },
                                 ),
                     ),
 
-                    // Шпаргалка: Индикатор "печатает..."
                     if (_typingUsers.isNotEmpty && !_isSearching)
                       Container(
                         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
                         color: Colors.grey.shade100,
                         child: Row(
                           children: [
-                            const SizedBox(
-                              width: 12,
-                              height: 12,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            ),
+                            const SizedBox(width: 12, height: 12, child: CircularProgressIndicator(strokeWidth: 2)),
                             const SizedBox(width: 8),
-                            Text(
-                              '${_typingUsers.values.join(", ")} печатает...',
-                              style: TextStyle(fontSize: 12, color: Colors.grey.shade700),
-                            ),
+                            Text('${_typingUsers.values.join(", ")} печатает...',
+                                style: TextStyle(fontSize: 12, color: Colors.grey.shade700)),
                           ],
                         ),
                       ),
@@ -841,13 +843,7 @@ class _ChatScreenState extends State<ChatScreen> {
                         padding: const EdgeInsets.all(8),
                         decoration: BoxDecoration(
                           color: Colors.white,
-                          boxShadow: [
-                            BoxShadow(
-                              color: Colors.black.withOpacity(0.1),
-                              blurRadius: 4,
-                              offset: const Offset(0, -2),
-                            ),
-                          ],
+                          boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.1), blurRadius: 4, offset: const Offset(0, -2))],
                         ),
                         child: Row(
                           children: [
@@ -857,8 +853,7 @@ class _ChatScreenState extends State<ChatScreen> {
                                 decoration: const InputDecoration(
                                   hintText: 'Напишите сообщение...',
                                   border: OutlineInputBorder(),
-                                  contentPadding: EdgeInsets.symmetric(
-                                      horizontal: 12, vertical: 8),
+                                  contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                                 ),
                                 onSubmitted: (_) => _sendMessage(),
                               ),

@@ -1,6 +1,6 @@
 // lib/services/chat_service.dart
 // Шпаргалка: Сервис для работы с WebSocket чатом.
-// Поддерживает: сообщения, статусы, typing, read.
+// Поддерживает: сообщения, статусы, typing (start/stop), read.
 
 import 'dart:async';
 import 'dart:convert';
@@ -78,14 +78,21 @@ class ChatService {
     }
   }
 
-  // Шпаргалка: Отправка события typing
-  void sendTyping() {
+  // Шпаргалка: Пользователь начал печатать
+  void sendTypingStart() {
     if (_channel != null) {
-      _channel!.sink.add(jsonEncode({'type': 'typing'}));
+      _channel!.sink.add(jsonEncode({'type': 'typing_start'}));
     }
   }
 
-  // Шпаргалка: Отправка события read
+  // Шпаргалка: Пользователь перестал печатать (таймаут 3 сек)
+  void sendTypingStop() {
+    if (_channel != null) {
+      _channel!.sink.add(jsonEncode({'type': 'typing_stop'}));
+    }
+  }
+
+  // Шпаргалка: Сообщение прочитано
   void sendRead(String messageId) {
     if (_channel != null) {
       _channel!.sink.add(jsonEncode({'type': 'read', 'message_id': messageId}));
