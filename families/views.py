@@ -1,369 +1,257 @@
 # families/views.py
-# Шпаргалка: Все REST API view для приложения families.
-# Включает: семьи, участники, инвайты, задачи, события, история чата с поиском.
-# ИСПРАВЛЕНО: ChatHistoryView — select_related('sender').prefetch_related('read_by')
-#             для устранения N+1 при отдаче истории чата.
-# НОВОЕ: фильтрация личных сообщений — пользователь видит только свои ЛС.
+# REST API: семьи, участники, сообщения (чат/ЛС), звонки, геолокация, задачи, события.
 
+import secrets
+from django.db import transaction
 from django.db.models import Q
-from rest_framework import generics, status, permissions, serializers
+from rest_framework import viewsets, permissions, mixins, status
+from rest_framework.decorators import action
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
-from rest_framework.pagination import PageNumberPagination
-from .models import Family, Membership, FamilyInvite, Task, Event, ChatMessage
-from .serializers import (
-    FamilySerializer, FamilyInviteSerializer, MembershipSerializer,
-    TaskSerializer, EventSerializer, ChatMessageSerializer
+from asgiref.sync import async_to_sync
+from channels.layers import get_channel_layer
+
+from .models import (
+    Family, Membership, ChatMessage, Call,
+    Location, Event, Task,
 )
-from django.shortcuts import get_object_or_404
+from .serializers import (
+    FamilySerializer, MembershipSerializer, ChatMessageSerializer,
+    CallSerializer, LocationSerializer, EventSerializer, TaskSerializer,
+)
 
 
-# ==========================================
-# ПАГИНАЦИЯ ДЛЯ ЧАТА
-# ==========================================
-
-class ChatMessagePagination(PageNumberPagination):
-    """Шпаргалка: Пагинация для истории чата. Отдаём по 50 сообщений за раз."""
-    page_size = 50
-    page_size_query_param = 'page_size'
-    max_page_size = 100
+def _user_family_ids(user):
+    """Set of family ids the user belongs to."""
+    return set(Membership.objects.filter(user=user).values_list("family_id", flat=True))
 
 
-# ==========================================
-# РАЗРЕШЕНИЯ
-# ==========================================
-
-class IsFamilyOwner(permissions.BasePermission):
-    """Шпаргалка: Разрешение, только владелец семьи может выполнять действие"""
-    def has_object_permission(self, request, view, obj):
-        membership = Membership.objects.filter(
-            user=request.user, 
-            family=obj.family,
-            role='owner', 
-            is_active=True
-        ).first()
-        return bool(membership)
+def _is_admin(user, family_id):
+    return Membership.objects.filter(
+        user=user, family_id=family_id, role=Membership.ROLE_ADMIN
+    ).exists()
 
 
-# ==========================================
-# СЕМЬИ
-# ==========================================
+def _family_param(request):
+    """Parse ?family=<id> safely. Returns None if absent, raises if not an integer."""
+    raw = request.query_params.get("family")
+    if raw in (None, ""):
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        raise ValidationError({"family": "Must be an integer."})
 
-class FamilyListCreateView(generics.ListCreateAPIView):
-    """Шпаргалка: GET - список семей, POST - создание новой семьи"""
+
+class FamilyViewSet(viewsets.ModelViewSet):
+    """Families. Members can read; only admins can change or delete."""
     serializer_class = FamilySerializer
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
-        return Family.objects.filter(
-            memberships__user=self.request.user, 
-            memberships__is_active=True
-        ).distinct()
+        return Family.objects.filter(id__in=_user_family_ids(self.request.user))
 
     def perform_create(self, serializer):
-        family = serializer.save()
-        nickname = getattr(self.request.user, 'first_name', '') or \
-                   getattr(self.request.user, 'email', 'Владелец').split('@')[0]
-        Membership.objects.create(
-            user=self.request.user,
-            family=family,
-            role='owner',
-            nickname=nickname
-        )
-
-
-# ==========================================
-# ИНВАЙТЫ
-# ==========================================
-
-class FamilyInviteCreateView(generics.CreateAPIView):
-    """Шпаргалка: Создание приглашения в семью (только для owner)"""
-    serializer_class = FamilyInviteSerializer
-    permission_classes = [permissions.IsAuthenticated, IsFamilyOwner]
-
-    def perform_create(self, serializer):
-        membership = Membership.objects.filter(
-            user=self.request.user, role='owner', is_active=True
-        ).first()
-        if not membership:
-            raise serializers.ValidationError(
-                {"detail": "Вы не являетесь владельцем семьи"}
+        with transaction.atomic():
+            family = serializer.save(invite_code=secrets.token_hex(4).upper())
+            Membership.objects.create(
+                family=family, user=self.request.user, role=Membership.ROLE_ADMIN
             )
-        serializer.save(family=membership.family, created_by=self.request.user)
-
-
-class FamilyJoinView(generics.GenericAPIView):
-    """Шпаргалка: Вход в семью по инвайт-коду"""
-    permission_classes = [permissions.IsAuthenticated]
-
-    def post(self, request, code):
-        invite = get_object_or_404(FamilyInvite, code=code)
-        
-        if not invite.is_valid():
-            return Response(
-                {"error": "Приглашение недействительно"}, 
-                status=status.HTTP_400_BAD_REQUEST
-            )
-        
-        if Membership.objects.filter(
-            user=request.user, family=invite.family, is_active=True
-        ).exists():
-            return Response(
-                {"error": "Вы уже состоите в этой семье"}, 
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
-        if Membership.objects.filter(
-            user=request.user, is_active=True
-        ).exists():
-            return Response(
-                {"error": "Вы уже состоите в другой семье"}, 
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
-        nickname = getattr(request.user, 'first_name', '') or 'Участник'
-        Membership.objects.create(
-            user=request.user,
-            family=invite.family,
-            role='child',
-            nickname=nickname
-        )
-        
-        invite.used_count += 1
-        invite.save()
-
-        return Response({
-            "message": f"Вы успешно присоединились к семье '{invite.family.name}'",
-            "family_id": str(invite.family.id)
-        }, status=status.HTTP_200_OK)
-
-
-# ==========================================
-# УЧАСТНИКИ
-# ==========================================
-
-class FamilyMemberListView(generics.ListAPIView):
-    """Шпаргалка: Просмотр списка всех активных участников текущей семьи"""
-    serializer_class = MembershipSerializer
-    permission_classes = [permissions.IsAuthenticated]
-
-    def get_queryset(self):
-        user_membership = Membership.objects.filter(
-            user=self.request.user, is_active=True
-        ).first()
-        if not user_membership:
-            return Membership.objects.none()
-        return Membership.objects.filter(
-            family=user_membership.family, is_active=True
-        )
-
-
-class FamilyMemberUpdateView(generics.UpdateAPIView):
-    """Шпаргалка: Изменение роли участника (доступно ТОЛЬКО владельцу)"""
-    serializer_class = MembershipSerializer
-    permission_classes = [permissions.IsAuthenticated, IsFamilyOwner]
-    
-    def get_queryset(self):
-        user_membership = Membership.objects.filter(
-            user=self.request.user, is_active=True
-        ).first()
-        if not user_membership:
-            return Membership.objects.none()
-        return Membership.objects.filter(
-            family=user_membership.family, is_active=True
-        )
 
     def perform_update(self, serializer):
-        target_membership = self.get_object()
-        new_role = serializer.validated_data.get('role')
-        
-        if target_membership.role == 'owner' and new_role != 'owner':
-            owners_count = Membership.objects.filter(
-                family=target_membership.family, role='owner', is_active=True
-            ).count()
-            if owners_count <= 1:
-                raise serializers.ValidationError(
-                    "Нельзя понизить роль последнего владельца семьи"
-                )
-        
+        if not _is_admin(self.request.user, serializer.instance.id):
+            raise PermissionDenied("Only family admins can change the family.")
         serializer.save()
 
-
-class FamilyMemberDestroyView(generics.DestroyAPIView):
-    """Шпаргалка: Исключение участника из семьи или самостоятельный выход"""
-    permission_classes = [permissions.IsAuthenticated]
-    
-    def get_queryset(self):
-        user_membership = Membership.objects.filter(
-            user=self.request.user, is_active=True
-        ).first()
-        if not user_membership:
-            return Membership.objects.none()
-        return Membership.objects.filter(
-            family=user_membership.family, is_active=True
-        )
-
     def perform_destroy(self, instance):
-        if instance.user != self.request.user:
-            is_owner = Membership.objects.filter(
-                user=self.request.user, family=instance.family, 
-                role='owner', is_active=True
-            ).exists()
-            
-            if not is_owner:
-                raise permissions.PermissionDenied(
-                    "Только владелец может исключать других участников"
-                )
-            
-            if instance.role == 'owner':
-                owners_count = Membership.objects.filter(
-                    family=instance.family, role='owner', is_active=True
-                ).count()
-                if owners_count <= 1:
-                    raise serializers.ValidationError(
-                        "Нельзя исключить последнего владельца"
-                    )
-        
-        instance.is_active = False
-        instance.save()
+        if not _is_admin(self.request.user, instance.id):
+            raise PermissionDenied("Only family admins can delete the family.")
+        instance.delete()
+
+    @action(detail=False, methods=["post"])
+    def join(self, request):
+        """POST /api/families/join/ {invite_code} - join a family."""
+        raw = request.data.get("invite_code")
+        if not isinstance(raw, str) or not raw.strip():
+            return Response({"detail": "Invite code is required."}, status=400)
+        code = raw.strip().upper()
+        family = Family.objects.filter(invite_code=code).first()
+        if not family:
+            return Response({"detail": "Invalid invite code."}, status=404)
+        Membership.objects.get_or_create(family=family, user=request.user)
+        return Response(FamilySerializer(family).data)
+
+    @action(detail=True, methods=["get"])
+    def members(self, request, pk=None):
+        """GET /api/families/<id>/members/ - members of a family you belong to."""
+        if int(pk) not in _user_family_ids(request.user):
+            return Response({"detail": "Not found."}, status=404)
+        qs = Membership.objects.filter(family_id=pk).select_related("user")
+        return Response(MembershipSerializer(qs, many=True).data)
 
 
-# ==========================================
-# ЗАДАЧИ
-# ==========================================
-
-class TaskListCreateView(generics.ListCreateAPIView):
-    """Шпаргалка: GET - список задач семьи, POST - создание новой задачи"""
-    serializer_class = TaskSerializer
-    permission_classes = [permissions.IsAuthenticated]
-
-    def get_queryset(self):
-        user_membership = Membership.objects.filter(
-            user=self.request.user, is_active=True
-        ).first()
-        if not user_membership:
-            return Task.objects.none()
-        return Task.objects.filter(family=user_membership.family)
-
-    def perform_create(self, serializer):
-        user_membership = Membership.objects.filter(
-            user=self.request.user, is_active=True
-        ).first()
-        if not user_membership:
-            raise serializers.ValidationError(
-                "Вы не состоите ни в одной активной семье"
-            )
-        serializer.save(
-            family=user_membership.family, created_by=self.request.user
-        )
-
-
-class TaskDetailView(generics.RetrieveUpdateDestroyAPIView):
-    """Шпаргалка: GET, PATCH (смена статуса), DELETE конкретной задачи"""
-    serializer_class = TaskSerializer
-    permission_classes = [permissions.IsAuthenticated]
-
-    def get_queryset(self):
-        user_membership = Membership.objects.filter(
-            user=self.request.user, is_active=True
-        ).first()
-        if not user_membership:
-            return Task.objects.none()
-        return Task.objects.filter(family=user_membership.family)
-
-
-# ==========================================
-# СОБЫТИЯ
-# ==========================================
-
-class EventListCreateView(generics.ListCreateAPIView):
-    """Шпаргалка: GET - список событий семьи, POST - создание нового события"""
-    serializer_class = EventSerializer
-    permission_classes = [permissions.IsAuthenticated]
-
-    def get_queryset(self):
-        user_membership = Membership.objects.filter(
-            user=self.request.user, is_active=True
-        ).first()
-        if not user_membership:
-            return Event.objects.none()
-        return Event.objects.filter(family=user_membership.family)
-
-    def perform_create(self, serializer):
-        user_membership = Membership.objects.filter(
-            user=self.request.user, is_active=True
-        ).first()
-        if not user_membership:
-            raise serializers.ValidationError(
-                "Вы не состоите ни в одной активной семье"
-            )
-        serializer.save(
-            family=user_membership.family, created_by=self.request.user
-        )
-
-
-class EventDetailView(generics.RetrieveUpdateDestroyAPIView):
-    """Шпаргалка: GET, PATCH, DELETE конкретного события"""
-    serializer_class = EventSerializer
-    permission_classes = [permissions.IsAuthenticated]
-
-    def get_queryset(self):
-        user_membership = Membership.objects.filter(
-            user=self.request.user, is_active=True
-        ).first()
-        if not user_membership:
-            return Event.objects.none()
-        return Event.objects.filter(family=user_membership.family)
-
-
-# ==========================================
-# ИСТОРИЯ ЧАТА С ПОИСКОМ
-# ==========================================
-
-class ChatHistoryView(generics.ListAPIView):
+class MessageViewSet(viewsets.ModelViewSet):
     """
-    Шпаргалка: Получение истории сообщений чата с пагинацией и поиском.
-    GET /api/families/chat/history/?page=1&q=текст
-
-    Параметр q (опциональный) - поиск по содержимому сообщений (case-insensitive).
-    Отдаёт сообщения в обратном хронологическом порядке (новые сверху).
-
-    НОВОЕ: фильтрация личных сообщений.
-    Пользователь видит:
-      - все общие сообщения (is_private=False);
-      - свои ЛС (где он sender);
-      - входящие ЛС (где он recipient).
-    Чужие ЛС не видит.
+    Chat messages. ?family=<id> for the group chat,
+    ?family=<id>&recipient=<id> for private messages.
+    Users can edit or delete only their own messages.
     """
     serializer_class = ChatMessageSerializer
     permission_classes = [permissions.IsAuthenticated]
-    pagination_class = ChatMessagePagination
+    http_method_names = ["get", "post", "delete", "head", "options"]
 
     def get_queryset(self):
-        """Возвращает сообщения только для семьи текущего пользователя"""
-        user_membership = Membership.objects.filter(
-            user=self.request.user, is_active=True
-        ).first()
+        user = self.request.user
+        family_id = _family_param(self.request)
+        recipient = self.request.query_params.get("recipient")
 
-        if not user_membership:
-            return ChatMessage.objects.none()
+        qs = ChatMessage.objects.filter(family_id__in=_user_family_ids(user))
+        if family_id is not None:
+            qs = qs.filter(family_id=family_id)
 
-        # ФИКС: select_related/prefetch_related убирают N+1 запросы
-        # при сериализации sender и read_by для каждого сообщения.
-        queryset = ChatMessage.objects.filter(
-            family=user_membership.family
-        ).select_related('sender', 'recipient').prefetch_related('read_by')
+        if recipient:
+            try:
+                recipient_id = int(recipient)
+            except (TypeError, ValueError):
+                raise ValidationError({"recipient": "Must be an integer."})
+            qs = qs.filter(
+                Q(sender=user, recipient_id=recipient_id) |
+                Q(sender_id=recipient_id, recipient=user)
+            )
+        else:
+            qs = qs.filter(recipient__isnull=True)
 
-        # НОВОЕ: фильтрация ЛС — видим только общие + свои
-        queryset = queryset.filter(
-            Q(is_private=False) |
-            Q(is_private=True, sender=self.request.user) |
-            Q(is_private=True, recipient=self.request.user)
+        return qs.order_by("created_at").select_related("sender")
+
+    def perform_create(self, serializer):
+        msg = serializer.save(sender=self.request.user)
+        self._broadcast(msg)
+
+    def perform_destroy(self, instance):
+        if instance.sender_id != self.request.user.id:
+            raise PermissionDenied("You can delete only your own messages.")
+        instance.delete()
+
+    def _broadcast(self, msg):
+        """Push the message over WebSocket. A broker failure must not fail the saved request."""
+        payload = {"type": "chat.message",
+                   "message": ChatMessageSerializer(msg).data, "tempId": None}
+        try:
+            layer = get_channel_layer()
+            if msg.recipient_id:
+                async_to_sync(layer.group_send)(f"family_{msg.family_id}_user_{msg.recipient_id}", payload)
+                async_to_sync(layer.group_send)(f"family_{msg.family_id}_user_{msg.sender_id}", payload)
+            else:
+                async_to_sync(layer.group_send)(f"family_{msg.family_id}", payload)
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception("Failed to broadcast chat message %s", msg.pk)
+
+
+class TaskViewSet(viewsets.ModelViewSet):
+    """Family tasks. Members can edit or delete only tasks they created."""
+    serializer_class = TaskSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        family_id = _family_param(self.request)
+        qs = Task.objects.filter(family_id__in=_user_family_ids(self.request.user))
+        if family_id is not None:
+            qs = qs.filter(family_id=family_id)
+        return qs.order_by("-created_at")
+
+    def perform_create(self, serializer):
+        serializer.save(created_by=self.request.user)
+
+    def _check_owner(self, instance):
+        if instance.created_by_id != self.request.user.id:
+            raise PermissionDenied("You can change only tasks you created.")
+
+    def perform_update(self, serializer):
+        self._check_owner(serializer.instance)
+        serializer.save()
+
+    def perform_destroy(self, instance):
+        self._check_owner(instance)
+        instance.delete()
+
+
+class EventViewSet(viewsets.ModelViewSet):
+    """Calendar events with participants. Only the creator can change or delete an event."""
+    serializer_class = EventSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        family_id = _family_param(self.request)
+        qs = Event.objects.filter(family_id__in=_user_family_ids(self.request.user))
+        if family_id is not None:
+            qs = qs.filter(family_id=family_id)
+        return qs.order_by("starts_at").prefetch_related("participants__user")
+
+    def perform_create(self, serializer):
+        serializer.save(created_by=self.request.user)
+
+    def _check_owner(self, instance):
+        if instance.created_by_id != self.request.user.id:
+            raise PermissionDenied("Only the creator can change this event.")
+
+    def perform_update(self, serializer):
+        self._check_owner(serializer.instance)
+        serializer.save()
+
+    def perform_destroy(self, instance):
+        self._check_owner(instance)
+        instance.delete()
+
+
+class CallViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.GenericViewSet):
+    """Call history. Read-only: calls are created and updated by the WebSocket consumer."""
+    serializer_class = CallSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        family_id = _family_param(self.request)
+        qs = Call.objects.filter(family_id__in=_user_family_ids(self.request.user))
+        if family_id is not None:
+            qs = qs.filter(family_id=family_id)
+        return qs.select_related("caller", "callee").order_by("-started_at")
+
+
+class LocationViewSet(viewsets.ModelViewSet):
+    """Current locations of family members (REST fallback to the WebSocket)."""
+    serializer_class = LocationSerializer
+    permission_classes = [permissions.IsAuthenticated]
+    http_method_names = ["get", "post", "patch", "head", "options"]
+
+    def get_queryset(self):
+        family_id = _family_param(self.request)
+        qs = Location.objects.filter(
+            family_id__in=_user_family_ids(self.request.user), is_sharing=True
         )
+        if family_id is not None:
+            qs = qs.filter(family_id=family_id)
+        return qs.select_related("user")
 
-        # Шпаргалка: Поиск по содержимому сообщений
-        search_query = self.request.query_params.get('q', '').strip()
-        if search_query:
-            queryset = queryset.filter(content__icontains=search_query)
+    def perform_create(self, serializer):
+        # One row per user and family: update it in place instead of duplicating.
+        family = serializer.validated_data["family"]
+        obj, _ = Location.objects.update_or_create(
+            user=self.request.user,
+            family=family,
+            defaults={
+                "lat": serializer.validated_data["lat"],
+                "lng": serializer.validated_data["lng"],
+                "is_sharing": serializer.validated_data.get("is_sharing", True),
+            },
+        )
+        serializer.instance = obj
 
-        # Обратный порядок — новые сверху
-        return queryset.order_by('-created_at')
+    def perform_update(self, serializer):
+        if serializer.instance.user_id != self.request.user.id:
+            raise PermissionDenied("You can update only your own location.")
+        serializer.save()
+
+    def perform_destroy(self, instance):
+        if instance.user_id != self.request.user.id:
+            raise PermissionDenied("You can delete only your own location.")
+        instance.delete()

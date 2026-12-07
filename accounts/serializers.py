@@ -5,12 +5,24 @@ from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 
 User = get_user_model()
 
+
+class UserSerializer(serializers.ModelSerializer):
+    """
+    Сериализатор для отображения профиля пользователя.
+    Используется в эндпоинте /me/ и при логине.
+    """
+    class Meta:
+        model = User
+        fields = ('id', 'email', 'first_name', 'last_name', 'avatar', 'status', 'fcm_token')
+        read_only_fields = ('id', 'status')
+
+
 class UserRegistrationSerializer(serializers.ModelSerializer):
     """
     Сериализатор для регистрации нового пользователя.
     Принимает email, password и опционально first_name, last_name.
     """
-    password = serializers.CharField(write_only=True, min_length=8)
+    password = serializers.CharField(write_only=True, min_length=6)
 
     class Meta:
         model = User
@@ -27,10 +39,11 @@ class UserRegistrationSerializer(serializers.ModelSerializer):
         )
         return user
 
+
 class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
     """
     Кастомный JWT-сериализатор.
-    Добавляет email и first_name в payload токена, чтобы клиент сразу их знал.
+    Добавляет профиль пользователя в ответ при логине.
     """
     @classmethod
     def get_token(cls, user):
@@ -38,3 +51,9 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
         token['email'] = user.email
         token['first_name'] = user.first_name
         return token
+
+    def validate(self, attrs):
+        data = super().validate(attrs)
+        # Добавляем данные пользователя прямо в ответ (чтобы Flutter сразу их получил)
+        data['user'] = UserSerializer(self.user).data
+        return data

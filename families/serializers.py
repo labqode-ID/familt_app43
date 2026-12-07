@@ -1,111 +1,200 @@
-# families/serializers.py
-# Шпаргалка: Сериализаторы для семей, участников, задач, событий и чата.
-# ВАЖНО: ChatMessageSerializer теперь включает read_by для статусов ✓✓.
-# ИСПРАВЛЕНО: get_read_by_user_ids приводит UUID к str — иначе JSON ломается.
-# НОВОЕ: поля для личных сообщений — is_private, recipient, recipient_name.
-
+from django.db import transaction
 from rest_framework import serializers
-from .models import Family, Membership, FamilyInvite, Event, Task, ChatMessage
+from accounts.serializers import UserSerializer
+from .models import (
+    Family, Membership, ChatMessage, Call,
+    Location, Event, EventParticipant, Task
+)
 
+class FamilyMemberCheckMixin:
+    """Makes sure the requesting user belongs to the family they reference."""
 
-class FamilySerializer(serializers.ModelSerializer):
-    """Шпаргалка: Сериализатор семьи."""
-    class Meta:
-        model = Family
-        fields = ('id', 'name', 'created_at', 'updated_at')
-        read_only_fields = ('id', 'created_at', 'updated_at')
+    def _request_user(self):
+        request = self.context.get("request")
+        return getattr(request, "user", None)
+
+    def _require_membership(self, family):
+        user = self._request_user()
+        if user is None or not user.is_authenticated:
+            raise serializers.ValidationError("Authentication required.")
+        if family is None:
+            raise serializers.ValidationError("Family is required.")
+        if not Membership.objects.filter(family=family, user=user).exists():
+            raise serializers.ValidationError("You are not a member of this family.")
+        return family
 
 
 class MembershipSerializer(serializers.ModelSerializer):
-    """Шпаргалка: Сериализатор для отображения участника семьи."""
-    user_email = serializers.EmailField(source='user.email', read_only=True)
-    user_display_name = serializers.SerializerMethodField()
+    user = UserSerializer(read_only=True)
 
     class Meta:
         model = Membership
-        fields = ('id', 'user', 'user_email', 'user_display_name', 'nickname', 'role', 'joined_at', 'is_active', 'status', 'last_seen')
-        read_only_fields = ('id', 'user', 'joined_at', 'is_active')
-
-    def get_user_display_name(self, obj):
-        return getattr(obj.user, 'first_name', '') or obj.user.email.split('@')[0]
+        fields = ["id", "user", "role", "joined_at"]
+        read_only_fields = fields
 
 
-class FamilyInviteSerializer(serializers.ModelSerializer):
-    """Шпаргалка: Сериализатор приглашения в семью."""
-    class Meta:
-        model = FamilyInvite
-        fields = ('id', 'family', 'code', 'created_by', 'expires_at', 'max_uses', 'used_count', 'is_active', 'created_at')
-        read_only_fields = ('id', 'family', 'code', 'created_by', 'used_count', 'created_at')
-
-
-class EventSerializer(serializers.ModelSerializer):
-    """Шпаргалка: Сериализатор события."""
-    created_by_name = serializers.SerializerMethodField(read_only=True)
+class FamilySerializer(serializers.ModelSerializer):
+    members = MembershipSerializer(source="memberships", many=True, read_only=True)
+    members_count = serializers.IntegerField(source="memberships.count", read_only=True)
 
     class Meta:
-        model = Event
-        fields = (
-            'id', 'family', 'title', 'description', 'event_date', 'created_by',
-            'created_by_name', 'notify_users', 'notify_at', 'is_recurring',
-            'recurrence_rule', 'attachment', 'created_at', 'updated_at'
-        )
-        read_only_fields = ('id', 'family', 'created_by', 'created_at', 'updated_at')
-
-    def get_created_by_name(self, obj):
-        return getattr(obj.created_by, 'first_name', '') or obj.created_by.email.split('@')[0]
+        model = Family
+        fields = ["id", "name", "invite_code", "created_at", "members", "members_count"]
+        read_only_fields = ["invite_code", "created_at"]
 
 
-class TaskSerializer(serializers.ModelSerializer):
-    """Шпаргалка: Сериализатор задачи."""
-    created_by_name = serializers.SerializerMethodField(read_only=True)
-    assignee_name = serializers.SerializerMethodField(read_only=True)
-
-    class Meta:
-        model = Task
-        fields = (
-            'id', 'family', 'title', 'description', 'assignee', 'assignee_name',
-            'created_by', 'created_by_name', 'status', 'due_date', 'created_at', 'updated_at'
-        )
-        read_only_fields = ('id', 'family', 'created_by', 'created_at', 'updated_at')
-
-    def get_created_by_name(self, obj):
-        return getattr(obj.created_by, 'first_name', '') or obj.created_by.email.split('@')[0]
-
-    def get_assignee_name(self, obj):
-        if obj.assignee:
-            return getattr(obj.assignee, 'first_name', '') or obj.assignee.email.split('@')[0]
-        return None
-
-
-class ChatMessageSerializer(serializers.ModelSerializer):
-    """
-    Шпаргалка: Сериализатор сообщения чата.
-    read_by_user_ids — список ID пользователей, прочитавших сообщение (для ✓✓).
-    НОВОЕ: is_private, recipient, recipient_name — для личных сообщений.
-    """
-    sender_name = serializers.SerializerMethodField(read_only=True)
-    read_by_user_ids = serializers.SerializerMethodField(read_only=True)
-    recipient_name = serializers.SerializerMethodField(read_only=True)
+class ChatMessageSerializer(FamilyMemberCheckMixin, serializers.ModelSerializer):
+    sender = UserSerializer(read_only=True)
+    is_private = serializers.BooleanField(read_only=True)
 
     class Meta:
         model = ChatMessage
-        fields = (
-            'id', 'family', 'sender', 'sender_name', 'content',
-            'message_type', 'created_at', 'read_by_user_ids',
-            'is_private', 'recipient', 'recipient_name',
+        fields = [
+            "id", "family", "sender", "recipient", "text",
+            "file", "created_at", "read_at", "is_private",
+        ]
+        read_only_fields = ["id", "sender", "created_at", "read_at", "is_private"]
+
+    def validate_family(self, family):
+        return self._require_membership(family)
+
+    def validate(self, attrs):
+        family = attrs.get("family", getattr(self.instance, "family", None))
+        recipient = attrs.get("recipient", getattr(self.instance, "recipient", None))
+        text = (attrs.get("text") or "").strip()
+        file = attrs.get("file")
+
+        if not text and not file:
+            raise serializers.ValidationError("A message needs text or a file.")
+        attrs["text"] = text
+
+        if recipient is not None:
+            if recipient == self._request_user():
+                raise serializers.ValidationError({"recipient": "You cannot message yourself."})
+            if not Membership.objects.filter(family=family, user=recipient).exists():
+                raise serializers.ValidationError({"recipient": "Recipient is not a member of this family."})
+        return attrs
+
+    # ДОБАВЛЕНО: перехватываем sender из views.py
+    def create(self, validated_data):
+        validated_data.pop('sender', None)
+        validated_data['sender'] = self._request_user()
+        return super().create(validated_data)
+
+
+class CallSerializer(serializers.ModelSerializer):
+    caller = UserSerializer(read_only=True)
+    callee = UserSerializer(read_only=True)
+
+    class Meta:
+        model = Call
+        fields = ["id", "family", "caller", "callee", "type", "status",
+                  "started_at", "ended_at", "duration"]
+        read_only_fields = fields
+
+
+class LocationSerializer(FamilyMemberCheckMixin, serializers.ModelSerializer):
+    user = UserSerializer(read_only=True)
+    lat = serializers.FloatField(min_value=-90, max_value=90)
+    lng = serializers.FloatField(min_value=-180, max_value=180)
+
+    class Meta:
+        model = Location
+        fields = ["id", "user", "family", "lat", "lng", "is_sharing", "updated_at"]
+        read_only_fields = ["id", "user", "updated_at"]
+
+    def validate_family(self, family):
+        return self._require_membership(family)
+
+
+class EventParticipantSerializer(serializers.ModelSerializer):
+    user = UserSerializer(read_only=True)
+
+    class Meta:
+        model = EventParticipant
+        fields = ["id", "user", "notify_before", "is_notified"]
+        read_only_fields = ["id", "is_notified"]
+
+
+class EventParticipantInputSerializer(serializers.Serializer):
+    user_id = serializers.IntegerField(min_value=1)
+    notify_before = serializers.IntegerField(min_value=0, max_value=10080, default=15)
+
+
+class EventSerializer(FamilyMemberCheckMixin, serializers.ModelSerializer):
+    created_by = UserSerializer(read_only=True)
+    participants = EventParticipantSerializer(many=True, read_only=True)
+    participants_data = EventParticipantInputSerializer(many=True, write_only=True, required=False)
+
+    class Meta:
+        model = Event
+        fields = ["id", "family", "title", "description", "starts_at", "location",
+                  "created_by", "created_at", "participants", "participants_data"]
+        read_only_fields = ["id", "created_by", "created_at", "participants"]
+
+    def validate_family(self, family):
+        return self._require_membership(family)
+
+    def validate(self, attrs):
+        family = attrs.get("family", getattr(self.instance, "family", None))
+        items = attrs.get("participants_data")
+        if items is None:
+            return attrs
+
+        user_ids = [item["user_id"] for item in items]
+        if len(user_ids) != len(set(user_ids)):
+            raise serializers.ValidationError({"participants_data": "Each user can only be added once."})
+
+        valid_ids = set(
+            Membership.objects.filter(family=family, user_id__in=user_ids)
+            .values_list("user_id", flat=True)
         )
-        read_only_fields = ('id', 'family', 'sender', 'created_at')
+        if set(user_ids) - valid_ids:
+            raise serializers.ValidationError(
+                {"participants_data": "Some users are not members of this family."}
+            )
+        return attrs
 
-    def get_sender_name(self, obj):
-        return getattr(obj.sender, 'first_name', '') or obj.sender.email.split('@')[0]
+    def _save_participants(self, event, items):
+        EventParticipant.objects.bulk_create([
+            EventParticipant(event=event, user_id=item["user_id"],
+                             notify_before=item["notify_before"])
+            for item in items
+        ])
 
-    def get_read_by_user_ids(self, obj):
-        # ФИКС: str(uid) — иначе UUID-объекты ломают JSON и не совпадают
-        # с форматом из WebSocket (consumers.py тоже шлёт str).
-        return [str(uid) for uid in obj.read_by.values_list('id', flat=True)]
+    @transaction.atomic
+    def create(self, validated_data):
+        participants = validated_data.pop("participants_data", [])
+        # ДОБАВЛЕНО: перехватываем created_by из views.py
+        validated_data.pop('created_by', None)
+        validated_data.setdefault("created_by", self._request_user())
+        event = Event.objects.create(**validated_data)
+        self._save_participants(event, participants)
+        return event
 
-    def get_recipient_name(self, obj):
-        """Шпаргалка: Имя получателя ЛС (для UI «Лично для: Мама»)."""
-        if not obj.recipient:
-            return None
-        return getattr(obj.recipient, 'first_name', '') or obj.recipient.email.split('@')[0]
+    @transaction.atomic
+    def update(self, instance, validated_data):
+        participants = validated_data.pop("participants_data", None)
+        for attr, value in validated_data.items():
+            setattr(instance, attr, value)
+        instance.save()
+        if participants is not None:
+            EventParticipant.objects.filter(event=instance).delete()
+            self._save_participants(instance, participants)
+        return instance
+
+
+class TaskSerializer(FamilyMemberCheckMixin, serializers.ModelSerializer):
+    class Meta:
+        model = Task
+        fields = ["id", "family", "title", "description", "is_done", "created_at"]
+        read_only_fields = ["id", "created_at"]
+
+    def validate_family(self, family):
+        return self._require_membership(family)
+
+    # ДОБАВЛЕНО: перехватываем created_by из views.py
+    def create(self, validated_data):
+        validated_data.pop('created_by', None)
+        validated_data['created_by'] = self._request_user()
+        return super().create(validated_data)

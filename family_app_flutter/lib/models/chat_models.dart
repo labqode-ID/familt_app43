@@ -1,14 +1,6 @@
 // lib/models/chat_models.dart
-// Шпаргалка: Модель сообщения чата.
-// ВАЖНО: Добавлено поле readByUserIds для статусов ✓✓.
-// НОВОЕ (оптимистичная отправка):
-// - status: sending | sent | error | read
-// - tempId: временный ID до подтверждения от сервера
-// - isPending: удобный геттер
-// НОВОЕ (личные сообщения):
-// - isPrivate: личное или общее
-// - recipientId: UUID получателя (для ЛС)
-// - recipientName: имя получателя (для UI)
+// Модель сообщения чата.
+// ИСПРАВЛЕНО: Безопасный парсинг sender (строки или объекта) и text/content.
 
 class ChatMessage {
   final String id;
@@ -18,25 +10,10 @@ class ChatMessage {
   final String timestamp;
   final String messageType;
   final List<String> readByUserIds;
-
-  /// Шпаргалка: Статус отправки.
-  /// sending — сообщение отправляется (часики)
-  /// sent    — сервер подтвердил (одна галочка)
-  /// read    — прочитано (две синие галочки, только для ЛС)
-  /// error   — ошибка отправки (красный восклицательный)
   final String status;
-
-  /// Шпаргалка: Временный ID для оптимистичной отправки.
-  /// null — сообщение уже с сервера (реальный id).
   final String? tempId;
-
-  /// Шпаргалка: Личное сообщение (видно только sender и recipient).
   final bool isPrivate;
-
-  /// Шпаргалка: UUID получателя (только для ЛС).
   final String? recipientId;
-
-  /// Шпаргалка: Имя получателя (для UI «Лично для: Мама»).
   final String? recipientName;
 
   ChatMessage({
@@ -54,37 +31,40 @@ class ChatMessage {
     this.recipientName,
   });
 
-  /// Шпаргалка: Сообщение ещё не подтверждено сервером.
   bool get isPending => status == 'sending';
-
-  /// Шпаргалка: Ошибка отправки.
   bool get hasError => status == 'error';
-
-  /// Шпаргалка: Прочитано ли кем-то (для ✓✓).
   bool get isRead => readByUserIds.isNotEmpty;
-
-  /// Шпаргалка: Прочитал ли конкретный пользователь.
   bool isReadBy(String userId) => readByUserIds.contains(userId);
 
   factory ChatMessage.fromJson(Map<String, dynamic> json) {
+    // Бэкенд Опуса может присылать sender как объект (вложенный) или как строку UUID
+    String senderId = '';
+    String senderName = '';
+    
+    if (json['sender'] is Map) {
+      senderId = (json['sender']['id'] ?? '').toString();
+      senderName = (json['sender']['first_name'] ?? json['sender']['email'] ?? '').toString();
+    } else {
+      senderId = (json['sender_id'] ?? json['sender'] ?? '').toString();
+      senderName = (json['sender_name'] ?? '').toString();
+    }
+
     return ChatMessage(
       id: (json['id'] ?? '').toString(),
-      sender: (json['sender_id'] ?? json['sender'] ?? '').toString(),
-      senderName: (json['sender_name'] ?? '').toString(),
-      text: (json['content'] ?? '').toString(),
+      sender: senderId,
+      senderName: senderName,
+      text: (json['text'] ?? json['content'] ?? '').toString(),
       timestamp: (json['created_at'] ?? '').toString(),
-      messageType: (json['message_type'] ?? 'text').toString(),
+      messageType: 'text',
       readByUserIds: _parseIdList(json['read_by_user_ids']),
       status: (json['status'] ?? 'sent').toString(),
-      tempId: json['temp_id']?.toString(),
-      isPrivate: json['is_private'] == true,
+      tempId: json['temp_id']?.toString() ?? json['tempId']?.toString(),
+      isPrivate: json['is_private'] == true || json['recipient'] != null,
       recipientId: json['recipient']?.toString(),
       recipientName: json['recipient_name']?.toString(),
     );
   }
 
-  /// Шпаргалка: Безопасно приводит список ID к List<String>.
-  /// Поддерживает: null, List<String>, List<int>, List<Map> (объекты с полем id).
   static List<String> _parseIdList(dynamic raw) {
     if (raw == null) return const [];
     if (raw is! List) return const [];

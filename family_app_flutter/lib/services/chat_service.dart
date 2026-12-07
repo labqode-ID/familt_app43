@@ -1,31 +1,26 @@
 // lib/services/chat_service.dart
-// Шпаргалка: Сервис для работы с WebSocket чатом.
-// Поддерживает: сообщения, статусы, typing (start/stop), read.
-// НОВОЕ (оптимистичная отправка):
-// 1. sendMessage возвращает tempId — экран сразу рисует сообщение
-// 2. Очередь исходящих: если WS не подключён — сообщения копятся
-// 3. При переподключении очередь автоматически отправляется
-// 4. Обработка read_update_bulk (батч с бэка)
-// НОВОЕ (личные сообщения):
-// 5. sendMessage принимает recipientId — для ЛС
-// 6. В очередь кладётся recipient_id — чтобы при реконнекте ЛС не потерялось
-// ИСПРАВЛЕНО:
-// - disconnect() безопасно вызывается до connect()
-// - dispose() не падает при повторном вызове
-// - debugPrint вместо print
+// Сервис WebSocket-чата: сообщения, статусы, typing, read, очередь отправки.
+// ИСПРАВЛЕНО: ключи action/text/tempId под новый бэкенд + добавлена обработка ошибок.
 
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
+
 import 'package:flutter/foundation.dart';
-import 'package:web_socket_channel/web_socket_channel.dart';
 import 'package:web_socket_channel/status.dart' as status;
+import 'package:web_socket_channel/web_socket_channel.dart';
 
 class ChatService {
   static const String wsBaseUrl =
       'wss://bug-free-space-spork-jr9x7656x7vgc56j5-8000.app.github.dev';
 
   WebSocketChannel? _channel;
+  StreamSubscription? _subscription;
+  bool _connecting = false;
+  int _connectionEpoch = 0;
+
+  final _random = Random();
+  int _tempCounter = 0;
 
   final StreamController<Map<String, dynamic>> _messageController =
       StreamController<Map<String, dynamic>>.broadcast();
@@ -37,178 +32,268 @@ class ChatService {
       StreamController<Map<String, dynamic>>.broadcast();
   final StreamController<bool> _connectionController =
       StreamController<bool>.broadcast();
+  final StreamController<Map<String, dynamic>> _sendErrorController =
+      StreamController<Map<String, dynamic>>.broadcast();
 
   Stream<Map<String, dynamic>> get messageStream => _messageController.stream;
   Stream<Map<String, dynamic>> get statusStream => _statusController.stream;
   Stream<Map<String, dynamic>> get typingStream => _typingController.stream;
   Stream<Map<String, dynamic>> get readStream => _readController.stream;
   Stream<bool> get connectionStream => _connectionController.stream;
+  Stream<Map<String, dynamic>> get sendErrorStream => _sendErrorController.stream;
 
-  bool get isConnected => _channel != null;
+  bool _ready = false;
+  bool get isConnected => _ready && _channel != null;
 
-  // Шпаргалка: Очередь сообщений, ожидающих отправки.
-  // Храним как Map с temp_id, чтобы экран мог сопоставить.
-  // НОВОЕ: сюда же кладём recipient_id, если это ЛС.
+  static const String _stPending = 'pending';
+  static const String _stFailed = 'failed';
+
   final List<Map<String, dynamic>> _outbox = [];
 
-  /// Шпаргалка: Генерирует временный ID для оптимистичной отправки.
   String _generateTempId() {
-    final rand = Random();
-    final suffix = rand.nextInt(999999).toString().padLeft(6, '0');
-    return 'temp_${DateTime.now().millisecondsSinceEpoch}_$suffix';
+    _tempCounter++;
+    final suffix = _random.nextInt(999999).toString().padLeft(6, '0');
+    return 'temp_${DateTime.now().microsecondsSinceEpoch}_${_tempCounter}_$suffix';
   }
 
   Future<void> connect(String token, String familyId) async {
-    if (_channel != null) disconnect();
+    await _teardown();
 
-    final uri =
-        Uri.parse('$wsBaseUrl/ws/families/$familyId/chat/?token=$token');
-    _channel = WebSocketChannel.connect(uri);
+    final epoch = ++_connectionEpoch;
+    _connecting = true;
+
+    final uri = Uri.parse('$wsBaseUrl/ws/family/${Uri.encodeComponent(familyId)}/')
+        .replace(queryParameters: {'token': token});
+
+    final channel = WebSocketChannel.connect(uri);
+    _channel = channel;
 
     try {
-      await _channel!.ready;
+      await channel.ready;
     } catch (e) {
       debugPrint('WebSocket не подключился: $e');
-      _channel = null;
-      _connectionController.add(false);
+      if (epoch == _connectionEpoch) {
+        _channel = null;
+        _ready = false;
+        _connecting = false;
+        _connectionController.add(false);
+      }
       return;
     }
 
-    _connectionController.add(true);
-
-    _channel!.stream.listen(
-      (data) {
-        try {
-          final decoded = jsonDecode(data) as Map<String, dynamic>;
-          final type = decoded['type'];
-
-          if (type == 'status_update') {
-            _statusController.add(decoded);
-          } else if (type == 'typing_update') {
-            _typingController.add(decoded);
-          } else if (type == 'read_update') {
-            _readController.add(decoded);
-          } else if (type == 'read_update_bulk') {
-            // ФИКС: батч-событие разворачиваем в N одиночных read_update.
-            final userId = decoded['user_id']?.toString();
-            final ids = (decoded['message_ids'] as List?) ?? const [];
-            for (final id in ids) {
-              _readController.add({
-                'type': 'read_update',
-                'message_id': id.toString(),
-                'user_id': userId,
-              });
-            }
-          } else {
-            _messageController.add(decoded);
-          }
-        } catch (e) {
-          debugPrint('Ошибка парсинга WebSocket: $e');
-        }
-      },
-      onError: (error) {
-        debugPrint('WebSocket ошибка: $error');
-        _channel = null;
-        _connectionController.add(false);
-      },
-      onDone: () {
-        _channel = null;
-        _connectionController.add(false);
-      },
-    );
-
-    // Шпаргалка: при подключении — отправляем накопленную очередь
-    _flushOutbox();
-  }
-
-  /// Шпаргалка: Отправляет сообщение. Возвращает tempId — по нему экран
-  /// найдёт своё «оптимистичное» сообщение, когда придёт эхо от сервера.
-  /// НОВОЕ: recipientId — если передан, сообщение уйдёт как ЛС.
-  String? sendMessage(String text, {String? recipientId}) {
-    final tempId = _generateTempId();
-    final payload = <String, dynamic>{
-      'type': 'text',
-      'content': text,
-      'temp_id': tempId, // сервер может вернуть эхо с этим же temp_id
-    };
-    if (recipientId != null && recipientId.isNotEmpty) {
-      payload['recipient_id'] = recipientId;
+    if (epoch != _connectionEpoch) {
+      try {
+        await channel.sink.close(status.normalClosure);
+      } catch (_) {}
+      return;
     }
 
-    if (_channel != null) {
+    _ready = true;
+    _connecting = false;
+    _connectionController.add(true);
+
+    _subscription = channel.stream.listen(
+      (data) => _onData(data, epoch),
+      onError: (error) {
+        debugPrint('WebSocket ошибка: $error');
+        _handleLoss(epoch);
+      },
+      onDone: () => _handleLoss(epoch),
+      cancelOnError: true,
+    );
+
+    _flushOutbox(); // При подключении отправляем накопившееся
+  }
+
+  void _onData(dynamic data, int epoch) {
+    if (epoch != _connectionEpoch) return;
+    try {
+      final decoded = jsonDecode(data as String);
+      if (decoded is! Map<String, dynamic>) return;
+      final action = decoded['action'];
+
+      if (action == 'status') {
+        _statusController.add({
+          'user_id': decoded['user']?.toString(),
+          'status': decoded['status'],
+        });
+      } else if (action == 'typing') {
+        _typingController.add({
+          'user_id': decoded['user']?.toString(),
+          'user_name': decoded['username'],
+          'is_typing': decoded['stop'] != true,
+        });
+      } else if (action == 'read') {
+        final ids = (decoded['message_ids'] as List?) ?? const [];
+        final userId = decoded['reader_id']?.toString();
+        for (final id in ids) {
+          _readController.add({
+            'type': 'read_update',
+            'message_id': id.toString(),
+            'user_id': userId,
+          });
+        }
+      } else if (action == 'message') {
+        // ИСПРАВЛЕНО: прокидываем tempId внутрь объекта message, чтобы chat_screen его нашел
+        final msg = decoded['message'] as Map<String, dynamic>? ?? {};
+        msg['temp_id'] = decoded['tempId']; 
+        _messageController.add(msg);
+      } else {
+        _messageController.add(decoded);
+      }
+    } catch (e) {
+      debugPrint('Ошибка парсинга WebSocket: $e');
+    }
+  }
+
+  void _handleLoss(int epoch) {
+    if (epoch != _connectionEpoch) return;
+    _ready = false;
+    _channel = null;
+    _subscription = null;
+    _connectionController.add(false);
+  }
+
+  String sendMessage(String text, {String? recipientId}) {
+    final tempId = _generateTempId();
+    final payload = <String, dynamic>{
+      'action': 'send',
+      'text': text,
+      'tempId': tempId,
+      'status': _stPending,
+    };
+    if (recipientId != null && recipientId.isNotEmpty) {
+      payload['recipient'] = recipientId;
+    }
+
+    if (isConnected) {
       try {
         _channel!.sink.add(jsonEncode(payload));
         return tempId;
       } catch (e) {
         debugPrint('Ошибка отправки, кладём в очередь: $e');
-        _outbox.add(payload);
-        return tempId;
       }
-    } else {
-      debugPrint('WS не подключён, кладём в очередь');
-      _outbox.add(payload);
-      return tempId;
     }
+
+    payload['status'] = _stFailed;
+    _outbox.add(payload);
+    _emitSendError(tempId, 'Сообщение не отправлено: нет соединения');
+    return tempId;
   }
 
-  /// Шпаргалка: Пытается отправить всё, что накопилось в очереди.
+  void _emitSendError(String tempId, String reason) {
+    if (_sendErrorController.isClosed) return;
+    _sendErrorController.add({
+      'temp_id': tempId,
+      'reason': reason,
+      'at': DateTime.now().toIso8601String(),
+    });
+  }
+
   void _flushOutbox() {
-    if (_outbox.isEmpty || _channel == null) return;
+    if (_outbox.isEmpty || !isConnected) return;
     debugPrint('Отправляем очередь: ${_outbox.length} сообщений');
-    final pending = List<Map<String, dynamic>>.from(_outbox);
-    _outbox.clear();
-    for (final payload in pending) {
+
+    final remaining = <Map<String, dynamic>>[];
+    for (final payload in _outbox) {
+      final tempId = payload['tempId'] as String?;
+      final body = Map<String, dynamic>.from(payload)..remove('status');
       try {
-        _channel!.sink.add(jsonEncode(payload));
+        _channel!.sink.add(jsonEncode(body));
       } catch (e) {
-        debugPrint('Не удалось отправить из очереди, возвращаем: $e');
-        _outbox.add(payload);
+        debugPrint('Не удалось отправить из очереди: $e');
+        payload['status'] = _stFailed;
+        remaining.add(payload);
+        if (tempId != null) {
+          _emitSendError(tempId, 'Повторная отправка не удалась');
+        }
       }
+    }
+    _outbox
+      ..clear()
+      ..addAll(remaining);
+  }
+
+  void retryFailed() {
+    if (!isConnected) {
+      for (final p in _outbox) {
+        _emitSendError(p['tempId'] as String? ?? '', 'Нет соединения');
+      }
+      return;
+    }
+    _flushOutbox();
+  }
+
+  void retryOne(String tempId) {
+    final index = _outbox.indexWhere((p) => p['tempId'] == tempId);
+    if (index < 0) return;
+    if (!isConnected) {
+      _emitSendError(tempId, 'Нет соединения');
+      return;
+    }
+    final payload = _outbox[index];
+    final body = Map<String, dynamic>.from(payload)..remove('status');
+    try {
+      _channel!.sink.add(jsonEncode(body));
+      _outbox.removeAt(index);
+    } catch (e) {
+      payload['status'] = _stFailed;
+      _emitSendError(tempId, 'Повторная отправка не удалась');
     }
   }
 
   void setStatus(String newStatus) {
-    if (_channel != null && ['online', 'offline', 'dnd'].contains(newStatus)) {
-      _channel!.sink
-          .add(jsonEncode({'type': 'status_change', 'status': newStatus}));
-    }
+    if (!isConnected) return;
+    if (!['online', 'offline', 'dnd'].contains(newStatus)) return;
+    _channel!.sink.add(jsonEncode({'action': 'status', 'value': newStatus}));
   }
 
   void sendTypingStart() {
-    if (_channel != null) {
-      _channel!.sink.add(jsonEncode({'type': 'typing_start'}));
-    }
+    if (isConnected) _channel!.sink.add(jsonEncode({'action': 'typing'}));
   }
 
   void sendTypingStop() {
-    if (_channel != null) {
-      _channel!.sink.add(jsonEncode({'type': 'typing_stop'}));
+    if (isConnected) _channel!.sink.add(jsonEncode({'action': 'typing', 'stop': true}));
+  }
+
+  void sendRead(String senderId) {
+    if (isConnected) {
+      _channel!.sink.add(jsonEncode({'action': 'read', 'sender': senderId}));
     }
   }
 
-  void sendRead(String messageId) {
-    if (_channel != null) {
-      _channel!.sink.add(jsonEncode({'type': 'read', 'message_id': messageId}));
+  Future<void> _teardown() async {
+    _connectionEpoch++;
+    _ready = false;
+    _connecting = false;
+    final sub = _subscription;
+    _subscription = null;
+    await sub?.cancel();
+    final channel = _channel;
+    _channel = null;
+    if (channel != null) {
+      try {
+        await channel.sink.close(status.normalClosure);
+      } catch (_) {}
     }
   }
 
   void disconnect() {
-    if (_channel != null) {
-      try {
-        _channel!.sink.close(status.normalClosure);
-      } catch (_) {
-        // уже закрыт — игнорируем
-      }
-      _channel = null;
-    }
+    _teardown();
   }
 
-  void dispose() {
-    disconnect();
-    if (!_messageController.isClosed) _messageController.close();
-    if (!_statusController.isClosed) _statusController.close();
-    if (!_typingController.isClosed) _typingController.close();
-    if (!_readController.isClosed) _readController.close();
-    if (!_connectionController.isClosed) _connectionController.close();
+  Future<void> dispose() async {
+    await _teardown();
+    _outbox.clear();
+    for (final c in [
+      _messageController,
+      _statusController,
+      _typingController,
+      _readController,
+      _sendErrorController,
+    ]) {
+      if (!c.isClosed) await c.close();
+    }
+    if (!_connectionController.isClosed) await _connectionController.close();
   }
 }
