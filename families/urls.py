@@ -8,7 +8,8 @@ from .views import (
     FamilyMemberListView, FamilyMemberUpdateView, FamilyMemberDestroyView,
     TaskListCreateView, TaskDetailView,
     EventListCreateView, EventDetailView,
-    ChatHistoryView
+    ChatHistoryView, ChatMessageSendView, CallListCreateView,
+    LocationListAPIView, LocationUpdateView
 )
 
 urlpatterns = [
@@ -30,6 +31,15 @@ urlpatterns = [
     path('events/', EventListCreateView.as_view(), name='event_list_create'),
     path('events/<uuid:pk>/', EventDetailView.as_view(), name='event_detail'),
     
-    # === ИСТОРИЯ ЧАТА (НОВОЕ) ===
+    # === ИСТОРИЯ ЧАТА ===
     path('chat/history/', ChatHistoryView.as_view(), name='chat_history'),
+    # Отправка сообщения с файлом (фото/видео/файл), multipart
+    path('chat/send/', ChatMessageSendView.as_view(), name='chat_send'),
+
+    # === ЗВОНКИ (ИСТОРИЯ) ===
+    path('calls/', CallListCreateView.as_view(), name='call_list_create'),
+
+    # === ГЕОЛОКАЦИЯ ===
+    path('locations/', LocationListAPIView.as_view(), name='location_list'),
+    path('locations/me/', LocationUpdateView.as_view(), name='location_me'),
 ]

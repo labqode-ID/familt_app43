@@ -7,10 +7,11 @@
 from rest_framework import generics, status, permissions, serializers
 from rest_framework.response import Response
 from rest_framework.pagination import PageNumberPagination
-from .models import Family, Membership, FamilyInvite, Task, Event, ChatMessage
+from .models import Family, Membership, FamilyInvite, Task, Event, ChatMessage, Call, Location
 from .serializers import (
     FamilySerializer, FamilyInviteSerializer, MembershipSerializer,
-    TaskSerializer, EventSerializer, ChatMessageSerializer
+    TaskSerializer, EventSerializer, ChatMessageSerializer,
+    CallSerializer, LocationSerializer
 )
 from django.shortcuts import get_object_or_404
 
@@ -351,3 +352,91 @@ class ChatHistoryView(generics.ListAPIView):
         
         # Обратный порядок — новые сверху
         return queryset.order_by('-created_at')
+
+# ==========================================
+# НОВЫЕ VIEW (спецификация): звонки, геолокация, медиа-сообщения
+# ==========================================
+
+def _get_user_family(user):
+    """Шпаргалка: хелпер — активная семья пользователя или None."""
+    membership = Membership.objects.filter(user=user, is_active=True).first()
+    return membership.family if membership else None
+
+
+class ChatMessageSendView(generics.CreateAPIView):
+    """
+    Шпаргалка: REST-отправка сообщения с файлом (фото/видео/документ).
+    POST /api/families/chat/send/  (multipart/form-data)
+    Поля: content, message_type (text|image|video|file), recipient (опц. — ЛС), file.
+    Дублирующая функциональность WebSocket (там текст без файлов).
+    """
+    serializer_class = ChatMessageSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def perform_create(self, serializer):
+        family = _get_user_family(self.request.user)
+        if not family:
+            raise serializers.ValidationError("Вы не состоите ни в одной активной семье")
+        message = serializer.save(family=family, sender=self.request.user)
+        # Отправитель сразу "прочитал" своё сообщение (для корректных ✓✓)
+        message.read_by.add(self.request.user)
+
+    def get_queryset(self):
+        # Только свои сообщения + общие (история отдаётся через ChatHistoryView)
+        return ChatMessage.objects.filter(sender=self.request.user)
+
+
+class CallListCreateView(generics.ListCreateAPIView):
+    """
+    Шпаргалка: История звонков семьи + регистрация нового звонка.
+    GET  /api/families/calls/ — список (кто, когда, длительность, статус)
+    POST /api/families/calls/ — создать запись о звонке (callee_id, type)
+    """
+    serializer_class = CallSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        family = _get_user_family(self.request.user)
+        if not family:
+            return Call.objects.none()
+        return Call.objects.filter(family=family).select_related('caller', 'callee')
+
+    def perform_create(self, serializer):
+        family = _get_user_family(self.request.user)
+        if not family:
+            raise serializers.ValidationError("Вы не состоите ни в одной активной семье")
+        serializer.save(family=family, caller=self.request.user, status='ringing')
+
+
+class LocationListAPIView(generics.ListAPIView):
+    """
+    Шпаргалка: Актуальные позиции всех членов семьи для вкладки «Карта».
+    GET /api/families/locations/
+    """
+    serializer_class = LocationSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        family = _get_user_family(self.request.user)
+        if not family:
+            return Location.objects.none()
+        # Показываем только тех, кто включил шаринг
+        return Location.objects.filter(family=family, is_sharing=True).select_related('user')
+
+
+class LocationUpdateView(generics.UpdateAPIView):
+    """
+    Шпаргалка: Обновление своей позиции / настроек шаринга и geofence.
+    PATCH /api/families/locations/me/  {lat, lng, is_sharing, home_lat, home_lng, geofence_radius_m}
+    (polling-альтернатива WebSocket location_update)
+    """
+    serializer_class = LocationSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_object(self):
+        family = _get_user_family(self.request.user)
+        location, _ = Location.objects.get_or_create(
+            user=self.request.user,
+            defaults={'family': family, 'lat': 0.0, 'lng': 0.0}
+        )
+        return location

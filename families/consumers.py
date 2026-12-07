@@ -14,7 +14,7 @@ import json
 import logging
 from channels.generic.websocket import AsyncJsonWebsocketConsumer
 from channels.db import database_sync_to_async
-from .models import Family, Membership, ChatMessage
+from .models import Family, Membership, ChatMessage, Call, Location
 from django.contrib.auth import get_user_model
 from rest_framework_simplejwt.tokens import AccessToken
 from rest_framework_simplejwt.exceptions import TokenError
@@ -50,6 +50,9 @@ class FamilyChatConsumer(AsyncJsonWebsocketConsumer):
             return
 
         await self.channel_layer.group_add(self.group_name, self.channel_name)
+        # НОВОЕ: персональная группа — для ЛС, сигналинга звонков и локаций
+        self.personal_group = f'family_{self.family_id}_user_{self.user_id}'
+        await self.channel_layer.group_add(self.personal_group, self.channel_name)
         await self.accept()
         logger.info(f'Пользователь {self.user_id} подключился к семье {self.family_id}')
 
@@ -60,12 +63,54 @@ class FamilyChatConsumer(AsyncJsonWebsocketConsumer):
 
     async def disconnect(self, close_code):
         await self.channel_layer.group_discard(self.group_name, self.channel_name)
+        if hasattr(self, 'personal_group'):
+            await self.channel_layer.group_discard(self.personal_group, self.channel_name)
         if hasattr(self, 'user_id') and self.user_id:
             await self.set_offline_status()
             await self.notify_typing_stop()
 
     async def receive_json(self, content, **kwargs):
+        # Шпаргалка: поддерживаем два стиля протокола:
+        # 1) старый: {'type': 'typing_start'|'read'|'status_change'|...}
+        # 2) спецификация: {'action': 'send'|'typing'|'read'|'status'|
+        #                   'call_offer'|'call_answer'|'call_reject'|'call_end'|
+        #                   'call_ice'|'location_update'}
+        action = content.get('action')
+
+        # === ЗВОНКИ (WebRTC сигналинг через WebSocket) ===
+        if action in ('call_offer', 'call_answer', 'call_ice', 'call_reject', 'call_end'):
+            await self.handle_call_signal(action, content)
+            return
+
+        # === ГЕОЛОКАЦИЯ: location_update (клиент -> сервер -> группа семьи) ===
+        if action == 'location_update':
+            await self.handle_location_update(content)
+            return
+
+        # === ОТПРАВКА СООБЩЕНИЯ (общий чат или ЛС) ===
+        if action == 'send':
+            await self.handle_send_message(content)
+            return
+
         message_type = content.get('type', 'text')
+
+        # action-стиль для typing / read / status
+        if action == 'typing':
+            if content.get('is_typing'):
+                await self.notify_typing_start()
+            else:
+                await self.notify_typing_stop()
+            return
+        if action == 'read':
+            message_id = content.get('message_id')
+            if message_id:
+                await self.mark_as_read(message_id)
+            return
+        if action == 'status':
+            new_status = content.get('status')
+            if new_status in ['online', 'offline', 'dnd']:
+                await self.update_status(new_status)
+            return
 
         if message_type == 'status_change':
             new_status = content.get('status')
@@ -232,6 +277,147 @@ class FamilyChatConsumer(AsyncJsonWebsocketConsumer):
         )
 
     # ==========================================
+    # НОВОЕ: ЛС, звонки (WebRTC сигналинг), геолокация
+    # ==========================================
+
+    async def handle_send_message(self, content):
+        """Отправка сообщения: общий чат (recipient=null) или ЛС (recipient=user_id)."""
+        text = content.get('content') or content.get('text') or ''
+        recipient_id = content.get('recipient')  # null/пусто => общее сообщение
+        temp_id = content.get('temp_id')          # для оптимистичной отправки на клиенте
+        message_type = content.get('message_type', 'text')
+        if not text and message_type == 'text':
+            return
+
+        saved = await self.save_message_full(text, message_type, recipient_id)
+
+        payload = {
+            'type': 'chat_message',
+            'temp_id': temp_id,
+            'message': {
+                'id': str(saved.id),
+                'sender_id': str(saved.sender_id),
+                'sender_name': saved.sender_name,
+                'recipient': str(saved.recipient_id) if saved.recipient_id else None,
+                'content': saved.content,
+                'message_type': saved.message_type,
+                'file_url': saved.file_url,
+                'created_at': saved.created_at.isoformat(),
+                'read_by_user_ids': [str(saved.sender_id)],
+            }
+        }
+        if recipient_id:
+            # ЛС: доставляем ТОЛЬКО в персональную группу получателя
+            await self.channel_layer.group_send(
+                f'family_{self.family_id}_user_{recipient_id}', payload)
+        else:
+            # Общий чат: вся семья
+            await self.channel_layer.group_send(self.group_name, payload)
+
+    async def handle_call_signal(self, action, content):
+        """
+        Шпаргалка: WebRTC сигналинг через WebSocket.
+        call_offer  -> пересылается callee + создаётся запись Call(status=ringing)
+        call_answer -> пересылается caller, Call.status=accepted, started_at=now
+        call_ice    -> прозрачная пересылка ICE-кандидатов между участниками
+        call_reject -> пересылается caller, Call.status=rejected
+        call_end    -> пересылается собеседнику, Call.status=ended, ended_at=now
+        """
+        callee_id = content.get('callee') or content.get('to')
+        call_id = content.get('call_id')
+
+        if action == 'call_offer':
+            if not callee_id:
+                return
+            real_call_id = await self._create_call_sync(callee_id, content.get('call_type', 'audio'))
+            await self.channel_layer.group_send(
+                f'family_{self.family_id}_user_{callee_id}',
+                {
+                    'type': 'incoming_call',
+                    'payload': {
+                        'action': 'call_offer',
+                        'call_id': str(real_call_id),
+                        'caller': str(self.user_id),
+                        'caller_name': await self.get_user_name(),
+                        'call_type': content.get('call_type', 'audio'),
+                        'sdp': content.get('sdp'),
+                    }
+                }
+            )
+            return
+
+        # Для остальных действий определяем собеседника по записи звонка
+        peer_id = await self._get_call_peer_sync(call_id)
+        if not peer_id:
+            return
+        peer_group = f'family_{self.family_id}_user_{peer_id}'
+
+        if action == 'call_answer':
+            await self._update_call_status_sync(call_id, 'accepted', started=True)
+        elif action == 'call_reject':
+            await self._update_call_status_sync(call_id, 'rejected')
+        elif action == 'call_end':
+            # Если callee не ответил — это missed; если отвечал — ended
+            status_new = await self._finalize_call_sync(call_id)
+            if status_new == 'missed':
+                # additional notify already covered by peer forwarding below
+                pass
+
+        await self.channel_layer.group_send(
+            peer_group,
+            {
+                'type': 'call_signal',
+                'payload': {
+                    'action': action,
+                    'call_id': call_id,
+                    'from': str(self.user_id),
+                    'sdp': content.get('sdp'),
+                    'candidate': content.get('candidate'),
+                }
+            }
+        )
+
+    async def handle_location_update(self, content):
+        """location_update: сохраняем координаты и рассылаем всей семье."""
+        lat = content.get('lat')
+        lng = content.get('lng')
+        if lat is None or lng is None:
+            return
+        is_sharing = bool(content.get('is_sharing', True))
+        outside = await self._save_location_sync(float(lat), float(lng), is_sharing)
+
+        # Рассылаем позицию в группу семьи (вкладка «Карта» обновляется в реальном времени)
+        await self.channel_layer.group_send(
+            self.group_name,
+            {
+                'type': 'location_update_broadcast',
+                'payload': {
+                    'action': 'location_update',
+                    'user_id': str(self.user_id),
+                    'user_name': await self.get_user_name(),
+                    'lat': float(lat),
+                    'lng': float(lng),
+                    'is_sharing': is_sharing,
+                    'outside_geofence': outside,
+                }
+            }
+        )
+
+    # --- Обработчики событий channel_layer (имена type с подчёркиваниями) ---
+
+    async def incoming_call(self, event):
+        """Входящий звонок: отправляем уведомление callee."""
+        await self.send_json(event['payload'])
+
+    async def call_signal(self, event):
+        """Прозрачная пересылка сигналинга (answer/ice/reject/end)."""
+        await self.send_json(event['payload'])
+
+    async def location_update_broadcast(self, event):
+        """Рассылка геопозиции участника семье."""
+        await self.send_json(event['payload'])
+
+    # ==========================================
     # Синхронные методы (database_sync_to_async)
     # ВСЕГДА получаем объекты заново по ID, не используем self.user
     # ==========================================
@@ -333,5 +519,117 @@ class FamilyChatConsumer(AsyncJsonWebsocketConsumer):
             sender_name=user.first_name or user.email.split('@')[0],
             content=msg.content,
             message_type=msg.message_type,
+            created_at=msg.created_at,
+        )
+    # ==========================================
+    # НОВЫЕ sync-методы БД (звонки, ЛС, геолокация)
+    # ==========================================
+
+    @database_sync_to_async
+    def _create_call_sync(self, callee_id, call_type):
+        """Создаёт запись звонка (status=ringing). Возвращает id звонка."""
+        family = Family.objects.get(id=self.family_id)
+        caller = User.objects.get(id=self.user_id)
+        try:
+            callee = User.objects.get(id=callee_id)
+        except User.DoesNotExist:
+            return None
+        call = Call.objects.create(family=family, caller=caller, callee=callee,
+                                   type=call_type, status='ringing')
+        return call.id
+
+    @database_sync_to_async
+    def _get_call_peer_sync(self, call_id):
+        """Возвращает id собеседника по звонку (для пересылки сигналинга)."""
+        from django.utils import timezone
+        if not call_id:
+            return None
+        call = Call.objects.filter(id=call_id).first()
+        if not call:
+            return None
+        user_id = str(self.user_id)
+        if str(call.caller_id) == user_id:
+            return str(call.callee_id)
+        if str(call.callee_id) == user_id:
+            return str(call.caller_id)
+        return None
+
+    @database_sync_to_async
+    def _update_call_status_sync(self, call_id, new_status, started=False):
+        """Обновляет статус звонка; started=True фиксирует начало разговора."""
+        if not call_id:
+            return
+        call = Call.objects.filter(id=call_id).first()
+        if not call:
+            return
+        call.status = new_status
+        if started:
+            from django.utils import timezone
+            call.started_at = timezone.now()
+        call.save()
+
+    @database_sync_to_async
+    def _finalize_call_sync(self, call_id):
+        """
+        Завершение звонка: если разговор начинался -> ended (+duration),
+        иначе callee не ответил -> missed.
+        """
+        from django.utils import timezone
+        if not call_id:
+            return None
+        call = Call.objects.filter(id=call_id).first()
+        if not call:
+            return None
+        if call.started_at:
+            call.status = 'ended'
+        else:
+            call.status = 'missed'
+        call.ended_at = timezone.now()
+        call.save()
+        return call.status
+
+    @database_sync_to_async
+    def _save_location_sync(self, lat, lng, is_sharing):
+        """Сохраняет/обновляет Location пользователя; возвращает флаг вне geofence."""
+        family = Family.objects.get(id=self.family_id)
+        user = User.objects.get(id=self.user_id)
+        loc, _ = Location.objects.update_or_create(
+            user=user,
+            defaults={'family': family, 'lat': lat, 'lng': lng, 'is_sharing': is_sharing},
+        )
+        outside = False
+        # Простая проверка радиуса безопасности (евклидова аппроксимация в градусах)
+        if loc.home_lat is not None and loc.geofence_radius_m:
+            import math
+            dist_m = math.hypot((loc.lat - loc.home_lat) * 111320,
+                                (loc.lng - loc.home_lng) * 111320 * math.cos(math.radians(loc.lat)))
+            outside = dist_m > loc.geofence_radius_m
+            if outside != loc.outside_geofence:
+                loc.outside_geofence = outside
+                loc.save(update_fields=['outside_geofence'])
+        return outside
+
+    @database_sync_to_async
+    def save_message_full(self, content, message_type, recipient_id):
+        """Сохранение сообщения с поддержкой ЛС (recipient) и медиа (file_url)."""
+        from types import SimpleNamespace
+        family = Family.objects.get(id=self.family_id)
+        user = User.objects.get(id=self.user_id)
+        recipient = None
+        if recipient_id:
+            recipient = User.objects.filter(id=recipient_id).first()
+        msg = ChatMessage.objects.create(
+            family=family, sender=user, recipient=recipient,
+            content=content, message_type=message_type,
+        )
+        msg.read_by.add(user)  # отправитель сразу прочитал
+        return SimpleNamespace(
+            id=msg.id,
+            sender_id=user.id,
+            sender_name=user.first_name or user.email.split('@')[0],
+            recipient_id=recipient.id if recipient else None,
+            content=msg.content,
+            message_type=msg.message_type,
+            file_url=msg.file.url if msg.file else None,
             created_at=msg.created_at,
         )

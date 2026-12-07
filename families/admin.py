@@ -2,7 +2,7 @@
 # Регистрация моделей семей в админке Django
 
 from django.contrib import admin
-from .models import Family, Membership, FamilyInvite, Event
+from .models import Family, Membership, FamilyInvite, Event, Task, ChatMessage, Call, Location, Notification
 
 
 @admin.register(Family)
@@ -34,3 +34,35 @@ class EventAdmin(admin.ModelAdmin):
     list_display = ('title', 'family', 'event_date', 'created_by', 'is_recurring')
     list_filter = ('is_recurring', 'event_date')
     search_fields = ('title', 'family__name')
+
+@admin.register(Task)
+class TaskAdmin(admin.ModelAdmin):
+    """Админка задач семьи"""
+    list_display = ('title', 'family', 'assignee', 'status', 'due_date')
+    list_filter = ('status',)
+
+
+@admin.register(ChatMessage)
+class ChatMessageAdmin(admin.ModelAdmin):
+    """Админка сообщений чата (общие и ЛС)"""
+    list_display = ('sender', 'family', 'recipient', 'message_type', 'created_at')
+    list_filter = ('message_type',)
+
+
+@admin.register(Call)
+class CallAdmin(admin.ModelAdmin):
+    """Админка истории звонков"""
+    list_display = ('caller', 'callee', 'type', 'status', 'started_at', 'ended_at')
+    list_filter = ('type', 'status')
+
+
+@admin.register(Location)
+class LocationAdmin(admin.ModelAdmin):
+    """Админка геолокации"""
+    list_display = ('user', 'family', 'lat', 'lng', 'is_sharing', 'outside_geofence', 'location_updated_at')
+
+
+@admin.register(Notification)
+class NotificationAdmin(admin.ModelAdmin):
+    """Админка уведомлений"""
+    list_display = ('user', 'type', 'event', 'scheduled_at', 'sent_at', 'is_read')
