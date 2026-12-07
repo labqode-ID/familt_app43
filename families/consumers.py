@@ -9,6 +9,11 @@
 # 6. ФИКС: отправитель сразу попадает в read_by своего сообщения
 # 7. ФИКС: авто-прочтение шлётся батчем, а не по одному событию
 # 8. ФИКС: в chat_message отдаём актуальный read_by_user_ids
+# 9. НОВОЕ: temp_id из клиента возвращается в эхе — оптимистичная отправка
+# 10. НОВОЕ: ЛИЧНЫЕ СООБЩЕНИЯ (ЛС)
+#     - Каждый пользователь подписан на user_<user_id>
+#     - ЛС шлётся только в user_<sender_id> и user_<recipient_id>
+#     - Семья ЛС не получает
 
 import json
 import logging
@@ -49,9 +54,14 @@ class FamilyChatConsumer(AsyncJsonWebsocketConsumer):
             await self.close()
             return
 
+        # Подписка на группу семьи (общие сообщения, статусы, typing)
         await self.channel_layer.group_add(self.group_name, self.channel_name)
+        # НОВОЕ: подписка на личную группу пользователя (для ЛС)
+        self.user_group_name = f'user_{self.user_id}'
+        await self.channel_layer.group_add(self.user_group_name, self.channel_name)
+
         await self.accept()
-        logger.info(f'Пользователь {self.user_id} подключился к семье {self.family_id}')
+        logger.info(f'Пользователь {self.user_id} подключился к семье {self.family_id} (личная группа: {self.user_group_name})')
 
         await self.set_online_status()
 
@@ -60,6 +70,9 @@ class FamilyChatConsumer(AsyncJsonWebsocketConsumer):
 
     async def disconnect(self, close_code):
         await self.channel_layer.group_discard(self.group_name, self.channel_name)
+        # НОВОЕ: отписка от личной группы
+        if hasattr(self, 'user_group_name'):
+            await self.channel_layer.group_discard(self.user_group_name, self.channel_name)
         if hasattr(self, 'user_id') and self.user_id:
             await self.set_offline_status()
             await self.notify_typing_stop()
@@ -91,24 +104,52 @@ class FamilyChatConsumer(AsyncJsonWebsocketConsumer):
         if not text_content and message_type == 'text':
             return
 
-        saved_message = await self.save_message(text_content, message_type)
+        # temp_id от клиента — вернём его в эхе для оптимистичной отправки
+        temp_id = content.get('temp_id')
+        # НОВОЕ: recipient_id — если передан, это ЛС
+        recipient_id = content.get('recipient_id')
+        is_private = bool(recipient_id)
 
-        # Отправитель сразу считается прочитавшим своё сообщение
-        await self.channel_layer.group_send(
-            self.group_name,
-            {
-                'type': 'chat_message',
-                'message': {
-                    'id': str(saved_message.id),
-                    'sender_id': str(saved_message.sender_id),
-                    'sender_name': saved_message.sender_name,
-                    'content': saved_message.content,
-                    'message_type': saved_message.message_type,
-                    'created_at': saved_message.created_at.isoformat(),
-                    'read_by_user_ids': [str(saved_message.sender_id)],
-                }
-            }
+        saved_message = await self.save_message(
+            text_content, message_type,
+            is_private=is_private,
+            recipient_id=recipient_id,
         )
+
+        payload = {
+            'type': 'chat_message',
+            'message': {
+                'id': str(saved_message.id),
+                'sender_id': str(saved_message.sender_id),
+                'sender_name': saved_message.sender_name,
+                'content': saved_message.content,
+                'message_type': saved_message.message_type,
+                'created_at': saved_message.created_at.isoformat(),
+                'read_by_user_ids': [str(saved_message.sender_id)],
+                'temp_id': temp_id,
+                'is_private': saved_message.is_private,
+                'recipient': str(saved_message.recipient_id) if saved_message.recipient_id else None,
+                'recipient_name': saved_message.recipient_name,
+            }
+        }
+
+        if is_private:
+            # НОВОЕ: ЛС — шлём только отправителю и получателю
+            await self.channel_layer.group_send(
+                f'user_{self.user_id}',
+                payload
+            )
+            if recipient_id and str(recipient_id) != str(self.user_id):
+                await self.channel_layer.group_send(
+                    f'user_{recipient_id}',
+                    payload
+                )
+        else:
+            # Общее сообщение — всей семье (как раньше)
+            await self.channel_layer.group_send(
+                self.group_name,
+                payload
+            )
 
     async def chat_message(self, event):
         await self.send_json(event['message'])
@@ -200,14 +241,27 @@ class FamilyChatConsumer(AsyncJsonWebsocketConsumer):
         success = await self._mark_as_read_sync(message_id, self.user_id)
         if success:
             logger.info(f'mark_as_read успешно, рассылаем read_update')
-            await self.channel_layer.group_send(
-                self.group_name,
-                {
-                    'type': 'message_read',
-                    'message_id': str(message_id),
-                    'user_id': str(self.user_id)
-                }
-            )
+            # Для ЛС read_update шлём только отправителю (через личную группу)
+            msg_info = await self._get_message_info_sync(message_id)
+            if msg_info and msg_info['is_private'] and msg_info['sender_id']:
+                await self.channel_layer.group_send(
+                    f"user_{msg_info['sender_id']}",
+                    {
+                        'type': 'message_read',
+                        'message_id': str(message_id),
+                        'user_id': str(self.user_id)
+                    }
+                )
+            else:
+                # Общее сообщение — всей семье (как раньше)
+                await self.channel_layer.group_send(
+                    self.group_name,
+                    {
+                        'type': 'message_read',
+                        'message_id': str(message_id),
+                        'user_id': str(self.user_id)
+                    }
+                )
         else:
             logger.warning(f'mark_as_read не удался для message={message_id}')
 
@@ -221,7 +275,7 @@ class FamilyChatConsumer(AsyncJsonWebsocketConsumer):
         str_ids = [str(msg_id) for msg_id in unread_ids]
         await self._mark_many_as_read_sync(str_ids, self.user_id)
 
-        # Одно событие вместо N
+        # Одно событие вместо N (для общих сообщений — в группу семьи)
         await self.channel_layer.group_send(
             self.group_name,
             {
@@ -285,6 +339,18 @@ class FamilyChatConsumer(AsyncJsonWebsocketConsumer):
             return False
 
     @database_sync_to_async
+    def _get_message_info_sync(self, message_id):
+        """Шпаргалка: Возвращает is_private и sender_id сообщения (для маршрутизации read_update)."""
+        try:
+            msg = ChatMessage.objects.get(id=message_id)
+            return {
+                'is_private': msg.is_private,
+                'sender_id': str(msg.sender_id),
+            }
+        except ChatMessage.DoesNotExist:
+            return None
+
+    @database_sync_to_async
     def _mark_many_as_read_sync(self, message_ids, user_id):
         """Батч-прочтение: один запрос вместо N."""
         try:
@@ -303,10 +369,16 @@ class FamilyChatConsumer(AsyncJsonWebsocketConsumer):
 
     @database_sync_to_async
     def get_unread_message_ids(self):
-        """ФИКС: получаем именно НЕПРОЧИТАННЫЕ сообщения (исключаем read_by)."""
+        """ФИКС: получаем именно НЕПРОЧИТАННЫЕ сообщения (исключаем read_by).
+        НОВОЕ: учитываем ЛС — видим только общие + свои."""
+        from django.db.models import Q
         return list(
             ChatMessage.objects.filter(
                 family_id=self.family_id,
+            ).filter(
+                Q(is_private=False) |
+                Q(is_private=True, sender_id=self.user_id) |
+                Q(is_private=True, recipient_id=self.user_id)
             ).exclude(
                 sender_id=self.user_id
             ).exclude(
@@ -315,15 +387,30 @@ class FamilyChatConsumer(AsyncJsonWebsocketConsumer):
         )
 
     @database_sync_to_async
-    def save_message(self, content, message_type):
+    def save_message(self, content, message_type, is_private=False, recipient_id=None):
+        """Шпаргалка: Возвращаем namedtuple-подобный объект с нужными полями.
+        НОВОЕ: поддержка ЛС — is_private и recipient."""
         from types import SimpleNamespace
         family = Family.objects.get(id=self.family_id)
         user = User.objects.get(id=self.user_id)
+
+        recipient = None
+        recipient_name = None
+        if is_private and recipient_id:
+            try:
+                recipient = User.objects.get(id=recipient_id)
+                recipient_name = recipient.first_name or recipient.email.split('@')[0]
+            except User.DoesNotExist:
+                logger.warning(f'Получатель {recipient_id} не найден, сохраняем как общее')
+                is_private = False
+
         msg = ChatMessage.objects.create(
             family=family,
             sender=user,
             content=content,
-            message_type=message_type
+            message_type=message_type,
+            is_private=is_private,
+            recipient=recipient,
         )
         # ФИКС: отправитель сразу прочитал своё сообщение
         msg.read_by.add(user)
@@ -334,4 +421,7 @@ class FamilyChatConsumer(AsyncJsonWebsocketConsumer):
             content=msg.content,
             message_type=msg.message_type,
             created_at=msg.created_at,
+            is_private=msg.is_private,
+            recipient_id=recipient.id if recipient else None,
+            recipient_name=recipient_name,
         )

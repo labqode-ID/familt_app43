@@ -1,6 +1,7 @@
 # families/models.py
 # Шпаргалка: Модели для семей, участников, инвайтов, событий, задач и чата.
 # ВАЖНО: ChatMessage теперь имеет поле read_by для отслеживания прочтения.
+# НОВОЕ: Личные сообщения (ЛС) — is_private + recipient.
 
 from django.db import models
 from django.conf import settings
@@ -10,12 +11,12 @@ from core.models import BaseModel
 class Family(BaseModel):
     """Модель семьи."""
     name = models.CharField(max_length=100, verbose_name='Название семьи')
-    
+
     class Meta:
         verbose_name = 'Семья'
         verbose_name_plural = 'Семьи'
         ordering = ['-created_at']
-    
+
     def __str__(self):
         return self.name
 
@@ -29,13 +30,13 @@ class Membership(BaseModel):
         ('child', 'Ребёнок'),
         ('viewer', 'Наблюдатель'),
     )
-    
+
     STATUS_CHOICES = (
         ('online', 'Онлайн'),
         ('offline', 'Оффлайн'),
         ('dnd', 'Не беспокоить'),
     )
-    
+
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.CASCADE,
@@ -54,13 +55,13 @@ class Membership(BaseModel):
     is_active = models.BooleanField(default=True, verbose_name='Активен')
     status = models.CharField(max_length=10, choices=STATUS_CHOICES, default='offline', verbose_name='Статус')
     last_seen = models.DateTimeField(auto_now=True, verbose_name='Был в сети')
-    
+
     class Meta:
         verbose_name = 'Участник семьи'
         verbose_name_plural = 'Участники семьи'
         unique_together = ('user', 'family')
         ordering = ['-joined_at']
-    
+
     def __str__(self):
         return f'{self.user.email} в {self.family.name} ({self.get_role_display()})'
 
@@ -74,15 +75,15 @@ class FamilyInvite(BaseModel):
     max_uses = models.PositiveIntegerField(null=True, blank=True, verbose_name='Максимум использований')
     used_count = models.PositiveIntegerField(default=0, verbose_name='Использовано раз')
     is_active = models.BooleanField(default=True, verbose_name='Активно')
-    
+
     class Meta:
         verbose_name = 'Приглашение'
         verbose_name_plural = 'Приглашения'
         ordering = ['-created_at']
-    
+
     def __str__(self):
         return f'Приглашение в {self.family.name} (код: {self.code[:8]}...)'
-    
+
     def is_valid(self):
         from django.utils import timezone
         if not self.is_active:
@@ -106,12 +107,12 @@ class Event(BaseModel):
     is_recurring = models.BooleanField(default=False, verbose_name='Повторяющееся')
     recurrence_rule = models.CharField(max_length=100, blank=True, verbose_name='Правило повторения')
     attachment = models.FileField(upload_to='events/attachments/', blank=True, null=True, verbose_name='Вложение')
-    
+
     class Meta:
         verbose_name = 'Событие'
         verbose_name_plural = 'События'
         ordering = ['event_date']
-    
+
     def __str__(self):
         return f'{self.title} ({self.event_date.strftime("%d.%m.%Y")})'
 
@@ -123,7 +124,7 @@ class Task(BaseModel):
         ('in_progress', 'В процессе'),
         ('done', 'Выполнено'),
     )
-    
+
     family = models.ForeignKey('Family', on_delete=models.CASCADE, related_name='tasks', verbose_name='Семья')
     title = models.CharField(max_length=255, verbose_name='Название задачи')
     description = models.TextField(blank=True, verbose_name='Описание')
@@ -131,12 +132,12 @@ class Task(BaseModel):
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='created_tasks', verbose_name='Создатель')
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending', verbose_name='Статус')
     due_date = models.DateTimeField(null=True, blank=True, verbose_name='Срок выполнения')
-    
+
     class Meta:
         verbose_name = 'Задача'
         verbose_name_plural = 'Задачи'
         ordering = ['-created_at']
-    
+
     def __str__(self):
         return f'{self.title} ({self.get_status_display()})'
 
@@ -145,6 +146,9 @@ class ChatMessage(BaseModel):
     """
     Шпаргалка: Модель сообщения в семейном чате.
     read_by — пользователи, которые прочитали сообщение (для статусов ✓✓).
+    НОВОЕ: Личные сообщения (ЛС):
+    - is_private=True и recipient=<User> — сообщение видно только sender и recipient.
+    - is_private=False — обычное сообщение, видят все участники семьи.
     """
     MESSAGE_TYPE_CHOICES = (
         ('text', 'Текст'),
@@ -177,6 +181,21 @@ class ChatMessage(BaseModel):
         blank=True,
         verbose_name='Прочитано'
     )
+    # НОВОЕ: Личные сообщения
+    is_private = models.BooleanField(
+        default=False,
+        db_index=True,
+        verbose_name='Личное сообщение'
+    )
+    recipient = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='received_private_messages',
+        db_index=True,
+        verbose_name='Получатель (для ЛС)'
+    )
 
     class Meta:
         verbose_name = 'Сообщение чата'
@@ -184,4 +203,5 @@ class ChatMessage(BaseModel):
         ordering = ['created_at']
 
     def __str__(self):
-        return f'{self.sender.email}: {self.content[:30]}...'
+        prefix = '🔒 ' if self.is_private else ''
+        return f'{prefix}{self.sender.email}: {self.content[:30]}...'

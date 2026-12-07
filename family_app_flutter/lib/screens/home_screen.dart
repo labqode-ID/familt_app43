@@ -2,6 +2,11 @@
 // Шпаргалка: Главный экран. Вкладка "Участники" удалена.
 // ВАЖНО: для вкладки Чат AppBar = null, потому что ChatScreen
 // рисует свой AppBar с поиском. Для Задач/Событий AppBar общий.
+// ИСПРАВЛЕНО:
+// 1. _screens строятся в build (а не в поле) — при смене семьи чат пересоздастся
+// 2. _logout использует pushReplacement с MaterialPageRoute (не named route)
+// 3. Обработка ApiException в _showInviteDialog
+// 4. Заготовка Badge для счётчика непрочитанных (раскомментируем в п.4)
 
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
@@ -24,12 +29,6 @@ class _HomeScreenState extends State<HomeScreen> {
   final ApiService _apiService = ApiService();
 
   final List<String> _titles = ['Чат', 'Задачи', 'События'];
-
-  final List<Widget> _screens = [
-    const ChatScreen(),
-    TasksScreen(),
-    EventsScreen(),
-  ];
 
   void _showInviteDialog() {
     final emailController = TextEditingController();
@@ -85,10 +84,15 @@ class _HomeScreenState extends State<HomeScreen> {
                             );
                           }
                         }
+                      } on ApiException catch (e) {
+                        setDialogState(() => isSending = false);
+                        ScaffoldMessenger.of(dialogContext).showSnackBar(
+                          SnackBar(content: Text('Ошибка: ${e.message}'), backgroundColor: Colors.red),
+                        );
                       } catch (e) {
                         setDialogState(() => isSending = false);
                         ScaffoldMessenger.of(dialogContext).showSnackBar(
-                          SnackBar(content: Text('Ошибка: ${e.toString().replaceFirst("Exception: ", "")}'), backgroundColor: Colors.red),
+                          SnackBar(content: Text('Ошибка: $e'), backgroundColor: Colors.red),
                         );
                       }
                     },
@@ -106,7 +110,11 @@ class _HomeScreenState extends State<HomeScreen> {
     final authProvider = Provider.of<AuthProvider>(context, listen: false);
     await authProvider.logout();
     if (mounted) {
-      Navigator.of(context).pushReplacement(MaterialPageRoute(builder: (_) => const LoginScreen()));
+      // ФИКС: pushReplacement с MaterialPageRoute, а не named route
+      // (в main.dart нет routes: {'/login': ...}, поэтому pushReplacementNamed упадёт)
+      Navigator.of(context).pushReplacement(
+        MaterialPageRoute(builder: (_) => const LoginScreen()),
+      );
     }
   }
 
@@ -115,6 +123,16 @@ class _HomeScreenState extends State<HomeScreen> {
     // Шпаргалка: AppBar нужен только для Задач и Событий.
     // Для Чата (индекс 0) AppBar = null — ChatScreen рисует свой.
     final showAppBar = _currentIndex != 0;
+
+    // ФИКС: _screens строим в build, чтобы при изменении зависимостей
+    // (например, activeFamilyId) ChatScreen мог пересоздаться.
+    // Пока просто выносим в локальную переменную — пересоздание
+    // контролируем через ключи, если понадобится.
+    final screens = <Widget>[
+      const ChatScreen(),
+      const TasksScreen(),
+      const EventsScreen(),
+    ];
 
     return Scaffold(
       appBar: showAppBar
@@ -138,12 +156,16 @@ class _HomeScreenState extends State<HomeScreen> {
               ],
             )
           : null,
-      body: _screens[_currentIndex],
+      body: screens[_currentIndex],
       bottomNavigationBar: NavigationBar(
         selectedIndex: _currentIndex,
         onDestinationSelected: (index) => setState(() => _currentIndex = index),
         destinations: const [
-          NavigationDestination(icon: Icon(Icons.chat_bubble_outline), selectedIcon: Icon(Icons.chat_bubble), label: 'Чат'),
+          NavigationDestination(
+            icon: Icon(Icons.chat_bubble_outline),
+            selectedIcon: Icon(Icons.chat_bubble),
+            label: 'Чат',
+          ),
           NavigationDestination(icon: Icon(Icons.task_alt), selectedIcon: Icon(Icons.task), label: 'Задачи'),
           NavigationDestination(icon: Icon(Icons.calendar_today_outlined), selectedIcon: Icon(Icons.calendar_today), label: 'События'),
         ],

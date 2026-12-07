@@ -1,10 +1,14 @@
 // lib/models/chat_models.dart
 // Шпаргалка: Модель сообщения чата.
 // ВАЖНО: Добавлено поле readByUserIds для статусов ✓✓.
-// ИСПРАВЛЕНО:
-// 1. Безопасный парсинг readByUserIds (строки/числа/UUID-объекты)
-// 2. Безопасный парсинг id (toString)
-// 3. toString для sender на случай UUID-объектов
+// НОВОЕ (оптимистичная отправка):
+// - status: sending | sent | error | read
+// - tempId: временный ID до подтверждения от сервера
+// - isPending: удобный геттер
+// НОВОЕ (личные сообщения):
+// - isPrivate: личное или общее
+// - recipientId: UUID получателя (для ЛС)
+// - recipientName: имя получателя (для UI)
 
 class ChatMessage {
   final String id;
@@ -13,7 +17,27 @@ class ChatMessage {
   final String text;
   final String timestamp;
   final String messageType;
-  final List<String> readByUserIds; // Шпаргалка: Кто прочитал
+  final List<String> readByUserIds;
+
+  /// Шпаргалка: Статус отправки.
+  /// sending — сообщение отправляется (часики)
+  /// sent    — сервер подтвердил (одна галочка)
+  /// read    — прочитано (две синие галочки, только для ЛС)
+  /// error   — ошибка отправки (красный восклицательный)
+  final String status;
+
+  /// Шпаргалка: Временный ID для оптимистичной отправки.
+  /// null — сообщение уже с сервера (реальный id).
+  final String? tempId;
+
+  /// Шпаргалка: Личное сообщение (видно только sender и recipient).
+  final bool isPrivate;
+
+  /// Шпаргалка: UUID получателя (только для ЛС).
+  final String? recipientId;
+
+  /// Шпаргалка: Имя получателя (для UI «Лично для: Мама»).
+  final String? recipientName;
 
   ChatMessage({
     required this.id,
@@ -23,7 +47,24 @@ class ChatMessage {
     required this.timestamp,
     required this.messageType,
     required this.readByUserIds,
+    this.status = 'sent',
+    this.tempId,
+    this.isPrivate = false,
+    this.recipientId,
+    this.recipientName,
   });
+
+  /// Шпаргалка: Сообщение ещё не подтверждено сервером.
+  bool get isPending => status == 'sending';
+
+  /// Шпаргалка: Ошибка отправки.
+  bool get hasError => status == 'error';
+
+  /// Шпаргалка: Прочитано ли кем-то (для ✓✓).
+  bool get isRead => readByUserIds.isNotEmpty;
+
+  /// Шпаргалка: Прочитал ли конкретный пользователь.
+  bool isReadBy(String userId) => readByUserIds.contains(userId);
 
   factory ChatMessage.fromJson(Map<String, dynamic> json) {
     return ChatMessage(
@@ -34,10 +75,15 @@ class ChatMessage {
       timestamp: (json['created_at'] ?? '').toString(),
       messageType: (json['message_type'] ?? 'text').toString(),
       readByUserIds: _parseIdList(json['read_by_user_ids']),
+      status: (json['status'] ?? 'sent').toString(),
+      tempId: json['temp_id']?.toString(),
+      isPrivate: json['is_private'] == true,
+      recipientId: json['recipient']?.toString(),
+      recipientName: json['recipient_name']?.toString(),
     );
   }
 
-  /// Безопасно приводит список ID к List<String>.
+  /// Шпаргалка: Безопасно приводит список ID к List<String>.
   /// Поддерживает: null, List<String>, List<int>, List<Map> (объекты с полем id).
   static List<String> _parseIdList(dynamic raw) {
     if (raw == null) return const [];
@@ -58,12 +104,6 @@ class ChatMessage {
     return result;
   }
 
-  /// Удобный хелпер: прочитал ли конкретный пользователь.
-  bool isReadBy(String userId) => readByUserIds.contains(userId);
-
-  /// Удобный хелпер: прочитано ли кем-то (для отрисовки ✓✓).
-  bool get isRead => readByUserIds.isNotEmpty;
-
   ChatMessage copyWith({
     String? id,
     String? sender,
@@ -72,6 +112,11 @@ class ChatMessage {
     String? timestamp,
     String? messageType,
     List<String>? readByUserIds,
+    String? status,
+    String? tempId,
+    bool? isPrivate,
+    String? recipientId,
+    String? recipientName,
   }) {
     return ChatMessage(
       id: id ?? this.id,
@@ -81,6 +126,11 @@ class ChatMessage {
       timestamp: timestamp ?? this.timestamp,
       messageType: messageType ?? this.messageType,
       readByUserIds: readByUserIds ?? this.readByUserIds,
+      status: status ?? this.status,
+      tempId: tempId ?? this.tempId,
+      isPrivate: isPrivate ?? this.isPrivate,
+      recipientId: recipientId ?? this.recipientId,
+      recipientName: recipientName ?? this.recipientName,
     );
   }
 }

@@ -1,8 +1,8 @@
 # families/serializers.py
 # Шпаргалка: Сериализаторы для семей, участников, задач, событий и чата.
 # ВАЖНО: ChatMessageSerializer теперь включает read_by для статусов ✓✓.
-# ИСПРАВЛЕНО: get_read_by_user_ids приводит UUID к str — иначе JSON ломается
-#             и формат не совпадает с тем, что шлёт WebSocket (consumers.py).
+# ИСПРАВЛЕНО: get_read_by_user_ids приводит UUID к str — иначе JSON ломается.
+# НОВОЕ: поля для личных сообщений — is_private, recipient, recipient_name.
 
 from rest_framework import serializers
 from .models import Family, Membership, FamilyInvite, Event, Task, ChatMessage
@@ -81,13 +81,19 @@ class ChatMessageSerializer(serializers.ModelSerializer):
     """
     Шпаргалка: Сериализатор сообщения чата.
     read_by_user_ids — список ID пользователей, прочитавших сообщение (для ✓✓).
+    НОВОЕ: is_private, recipient, recipient_name — для личных сообщений.
     """
     sender_name = serializers.SerializerMethodField(read_only=True)
     read_by_user_ids = serializers.SerializerMethodField(read_only=True)
+    recipient_name = serializers.SerializerMethodField(read_only=True)
 
     class Meta:
         model = ChatMessage
-        fields = ('id', 'family', 'sender', 'sender_name', 'content', 'message_type', 'created_at', 'read_by_user_ids')
+        fields = (
+            'id', 'family', 'sender', 'sender_name', 'content',
+            'message_type', 'created_at', 'read_by_user_ids',
+            'is_private', 'recipient', 'recipient_name',
+        )
         read_only_fields = ('id', 'family', 'sender', 'created_at')
 
     def get_sender_name(self, obj):
@@ -97,3 +103,9 @@ class ChatMessageSerializer(serializers.ModelSerializer):
         # ФИКС: str(uid) — иначе UUID-объекты ломают JSON и не совпадают
         # с форматом из WebSocket (consumers.py тоже шлёт str).
         return [str(uid) for uid in obj.read_by.values_list('id', flat=True)]
+
+    def get_recipient_name(self, obj):
+        """Шпаргалка: Имя получателя ЛС (для UI «Лично для: Мама»)."""
+        if not obj.recipient:
+            return None
+        return getattr(obj.recipient, 'first_name', '') or obj.recipient.email.split('@')[0]

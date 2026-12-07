@@ -3,7 +3,9 @@
 # Включает: семьи, участники, инвайты, задачи, события, история чата с поиском.
 # ИСПРАВЛЕНО: ChatHistoryView — select_related('sender').prefetch_related('read_by')
 #             для устранения N+1 при отдаче истории чата.
+# НОВОЕ: фильтрация личных сообщений — пользователь видит только свои ЛС.
 
+from django.db.models import Q
 from rest_framework import generics, status, permissions, serializers
 from rest_framework.response import Response
 from rest_framework.pagination import PageNumberPagination
@@ -321,9 +323,16 @@ class ChatHistoryView(generics.ListAPIView):
     """
     Шпаргалка: Получение истории сообщений чата с пагинацией и поиском.
     GET /api/families/chat/history/?page=1&q=текст
-    
+
     Параметр q (опциональный) - поиск по содержимому сообщений (case-insensitive).
     Отдаёт сообщения в обратном хронологическом порядке (новые сверху).
+
+    НОВОЕ: фильтрация личных сообщений.
+    Пользователь видит:
+      - все общие сообщения (is_private=False);
+      - свои ЛС (где он sender);
+      - входящие ЛС (где он recipient).
+    Чужие ЛС не видит.
     """
     serializer_class = ChatMessageSerializer
     permission_classes = [permissions.IsAuthenticated]
@@ -334,20 +343,27 @@ class ChatHistoryView(generics.ListAPIView):
         user_membership = Membership.objects.filter(
             user=self.request.user, is_active=True
         ).first()
-        
+
         if not user_membership:
             return ChatMessage.objects.none()
-        
+
         # ФИКС: select_related/prefetch_related убирают N+1 запросы
         # при сериализации sender и read_by для каждого сообщения.
         queryset = ChatMessage.objects.filter(
             family=user_membership.family
-        ).select_related('sender').prefetch_related('read_by')
-        
+        ).select_related('sender', 'recipient').prefetch_related('read_by')
+
+        # НОВОЕ: фильтрация ЛС — видим только общие + свои
+        queryset = queryset.filter(
+            Q(is_private=False) |
+            Q(is_private=True, sender=self.request.user) |
+            Q(is_private=True, recipient=self.request.user)
+        )
+
         # Шпаргалка: Поиск по содержимому сообщений
         search_query = self.request.query_params.get('q', '').strip()
         if search_query:
             queryset = queryset.filter(content__icontains=search_query)
-        
+
         # Обратный порядок — новые сверху
         return queryset.order_by('-created_at')
